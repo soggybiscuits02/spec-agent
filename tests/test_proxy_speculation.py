@@ -8,6 +8,7 @@ import pytest
 
 from spec_agent.proxy import OpenAIChatCompletionsProxy
 from spec_agent.proxy_turn import ContextualToolCall
+from spec_agent.tools.canonicalize import canonicalize_pytest_output
 
 TOOL_OUTPUT = '{"value":"learned"}'
 TOOL_ID = "call_lookup"
@@ -46,13 +47,13 @@ def _tool_result_request(output: str = TOOL_OUTPUT) -> dict[str, object]:
     return body
 
 
-def _http_request(port: int, body: dict[str, object]):
+def _http_request(port: int, body: dict[str, object], path: str = "/v1/chat/completions"):
     async def run():
         payload = json.dumps(body, separators=(",", ":")).encode()
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(
-            b"POST /v1/chat/completions HTTP/1.1\r\n"
-            b"Host: 127.0.0.1\r\nAuthorization: Bearer test-key\r\n"
+            f"POST {path} HTTP/1.1\r\n".encode()
+            + b"Host: 127.0.0.1\r\nAuthorization: Bearer test-key\r\n"
             b"Content-Type: application/json\r\n"
             + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
             + payload
@@ -97,13 +98,17 @@ async def _write_response(writer: asyncio.StreamWriter, body: bytes) -> None:
     await writer.wait_closed()
 
 
-async def _learn_model(proxy: OpenAIChatCompletionsProxy, count: int = 3) -> None:
+async def _learn_model(
+    proxy: OpenAIChatCompletionsProxy,
+    count: int = 3,
+    output: str = TOOL_OUTPUT,
+) -> None:
     context = proxy.coordinator._context_key([
         ("Authorization", "Bearer test-key"),
     ])
     call = ContextualToolCall("lookup", {"key": "x"}, context)
     for _ in range(count):
-        proxy.coordinator.model.observe(call, TOOL_OUTPUT)
+        proxy.coordinator.model.observe(call, output)
 
 
 @pytest.mark.asyncio

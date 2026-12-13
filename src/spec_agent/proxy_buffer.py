@@ -96,7 +96,14 @@ class InFlightSSEBuffer:
                 # Cancellation must remain best-effort and must not mask the
                 # caller's fail-open path or reveal control-plane details.
                 pass
-        await self.fail(BufferAborted(reason))
+        async with self._condition:
+            self._chunks.clear()
+            self._queued_bytes = 0
+            if not self._finished:
+                self._error = BufferAborted(reason)
+                self._finished = True
+                self.finished_at = perf_counter()
+            self._condition.notify_all()
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
         async with self._condition:

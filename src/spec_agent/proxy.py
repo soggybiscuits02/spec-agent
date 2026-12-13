@@ -1,9 +1,9 @@
-"""Bounded HTTP/1.1 proxy with conservative Chat Completions turn-ahead.
+"""Bounded HTTP/1.1 proxy with conservative OpenAI/Anthropic turn-ahead.
 
-The proxy forwards one configured endpoint and preserves upstream response
-bytes while streaming with backpressure. It never executes tools; it may learn
-single-tool outcomes and prefetch a continuation, serving it only after exact
-request, message-prefix, tool-call-ID, and observed tool-output verification.
+The proxy forwards configured Chat Completions or Anthropic Messages endpoints
+and preserves upstream response bytes while streaming with backpressure. It
+never executes tools; it may learn single-tool outcomes and prefetch a
+continuation, serving it only after exact request, prefix, ID, and output checks.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import re
 import ssl
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Any
@@ -30,8 +31,8 @@ from spec_agent.core.prediction import OutcomePrediction
 from spec_agent.models.lifecycle import BackendLifecycleHook
 from spec_agent.proxy_buffer import InFlightSSEBuffer
 from spec_agent.tools.canonicalize import canonicalize_pytest_output
+from spec_agent.proxy_formats import FORMATS_BY_PATH, WireFormatAdapter
 from spec_agent.proxy_turn import (
-    ChatCompletionResponseObserver,
     ContextualToolCall,
     ObservedToolTurn,
     canonical_digest,
@@ -66,10 +67,14 @@ class _PrefetchCandidate:
     task: asyncio.Task[None] | None = None
     request_id: str | None = None
     slot_released: bool = False
+    started_at: float = 0.0
+    cancelled: bool = False
+    waste_recorded: bool = False
 
 
 @dataclass
 class _PendingToolTurn:
+    adapter: WireFormatAdapter
     call: ContextualToolCall
     tool_call_id: str
     assistant_message: dict[str, Any]
@@ -117,6 +122,7 @@ class TurnAheadProxyCoordinator:
         max_speculative_completion_tokens: int = 512,
         max_pending_turns: int = 32,
         pending_ttl_seconds: float = 120.0,
+        max_session_rewrites: int = 512,
     ) -> None:
         if type(max_speculative_branches) is not int or not 1 <= max_speculative_branches <= 16:
             raise ValueError("max_speculative_branches must be an integer between 1 and 16")
@@ -124,6 +130,8 @@ class TurnAheadProxyCoordinator:
             raise ValueError("max_speculative_completion_tokens must be a positive integer")
         if type(max_pending_turns) is not int or max_pending_turns < 1:
             raise ValueError("max_pending_turns must be a positive integer")
+        if type(max_session_rewrites) is not int or max_session_rewrites < 1:
+            raise ValueError("max_session_rewrites must be a positive integer")
         if not 0 < pending_ttl_seconds < float("inf"):
             raise ValueError("pending_ttl_seconds must be finite and positive")
         self.proxy = proxy
@@ -131,6 +139,8 @@ class TurnAheadProxyCoordinator:
         self.max_speculative_completion_tokens = max_speculative_completion_tokens
         self.max_pending_turns = max_pending_turns
         self.pending_ttl_seconds = float(pending_ttl_seconds)
+        self.max_session_rewrites = max_session_rewrites
+        self._session_rewrites: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._session_context = f"process:{uuid.uuid4().hex}"
         self.model = bayesian_model or proxy._make_bayesian_model()
         self.gate = adaptive_gate or AdaptiveSpeculationGate(known_fast_tools=frozenset())
@@ -140,7 +150,7 @@ class TurnAheadProxyCoordinator:
             max_aborted_branches=64,
             max_consecutive_misses=3,
         )
-        self._pending: dict[tuple[str, str], _PendingToolTurn] = {}
+        self._pending: dict[tuple[str, str, str], _PendingToolTurn] = {}
         self.stats: dict[str, float | int] = {
             "turns_observed": 0,
             "prefetch_attempts": 0,
@@ -184,6 +194,36 @@ class TurnAheadProxyCoordinator:
         envelope = {key: value for key, value in request_body.items() if key != "messages"}
         return canonical_digest(envelope)
 
+    def remember_session_rewrite(self, pending: _PendingToolTurn, content: str) -> None:
+        key = (
+            pending.auth_fingerprint,
+            pending.adapter.name,
+            pending.tool_call_id,
+            pending.prefix_fingerprint,
+        )
+        self._session_rewrites[key] = content
+        self._session_rewrites.move_to_end(key)
+        while len(self._session_rewrites) > self.max_session_rewrites:
+            self._session_rewrites.popitem(last=False)
+
+    def rewrite_session_history(
+        self,
+        request_body: dict[str, Any] | None,
+        headers: list[tuple[str, str]],
+        adapter: WireFormatAdapter,
+    ) -> int:
+        if request_body is None:
+            return 0
+        auth = self._auth_fingerprint(headers)
+        rewritten = 0
+        for key, content in list(self._session_rewrites.items()):
+            if key[0] != auth or key[1] != adapter.name:
+                continue
+            if adapter.rewrite_history_result(request_body, key[2], key[3], content):
+                self._session_rewrites.move_to_end(key)
+                rewritten += 1
+        return rewritten
+
     def _context_key(self, headers: list[tuple[str, str]]) -> str | None:
         value = self._header_value(headers, _WORKSPACE_DIGEST_HEADER)
         if value is None:
@@ -203,57 +243,34 @@ class TurnAheadProxyCoordinator:
             return None
         return min(values)
 
-    def _tool_result(self, request_body: dict[str, Any], call_id: str) -> dict[str, Any] | None:
-        messages = request_body.get("messages")
-        if not isinstance(messages, list):
-            return None
-        for message in reversed(messages):
-            if (
-                isinstance(message, dict)
-                and message.get("role") == "tool"
-                and message.get("tool_call_id") == call_id
-            ):
-                return message
-        return None
-
     def take_pending(
-        self, request_body: dict[str, Any] | None, headers: list[tuple[str, str]]
+        self,
+        request_body: dict[str, Any] | None,
+        headers: list[tuple[str, str]],
+        adapter: WireFormatAdapter,
     ) -> _PendingToolTurn | None:
-        if request_body is None:
-            return None
-        messages = request_body.get("messages")
-        if not isinstance(messages, list):
+        if request_body is None or not isinstance(request_body.get("messages"), list):
             return None
         auth = self._auth_fingerprint(headers)
-        referenced_ids: list[str] = []
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            if message.get("role") == "tool" and isinstance(message.get("tool_call_id"), str):
-                referenced_ids.append(message["tool_call_id"])
-            if message.get("role") == "assistant":
-                calls = message.get("tool_calls")
-                if isinstance(calls, list):
-                    referenced_ids.extend(
-                        item["id"] for item in calls
-                        if isinstance(item, dict) and isinstance(item.get("id"), str)
-                    )
+        referenced_ids = adapter.referenced_tool_call_ids(request_body)
         for call_id in reversed(referenced_ids):
-            pending = self._pending.pop((auth, call_id), None)
+            pending = self._pending.pop((auth, adapter.name, call_id), None)
             if pending is not None:
                 return pending
-        # If the harness rewrote/removed the ID or started an intervention on
-        # the same conversation prefix, consume a unique matching pending turn
-        # so its speculative request is cancelled rather than orphaned.
+        # An ID/auth mutation or an intervening request on an unambiguous
+        # conversation prefix cancels, rather than orphaning, a stale lane.
         foreign_matches = [
             key for key in self._pending
-            if key[1] in referenced_ids
+            if key[1] == adapter.name and key[2] in referenced_ids
         ]
         if len(foreign_matches) == 1:
             return self._pending.pop(foreign_matches[0])
-        matches: list[tuple[str, str]] = []
+        matches: list[tuple[str, str, str]] = []
+        messages = request_body["messages"]
         try:
             for key, pending in self._pending.items():
+                if key[0] != auth or key[1] != adapter.name:
+                    continue
                 original_messages = pending.request_body.get("messages")
                 if (
                     isinstance(original_messages, list)
@@ -273,6 +290,7 @@ class TurnAheadProxyCoordinator:
         request_body: dict[str, Any] | None,
         headers: list[tuple[str, str]],
         upstream_path: str,
+        adapter: WireFormatAdapter,
         observed: ObservedToolTurn | None,
     ) -> None:
         if request_body is None or observed is None:
@@ -285,7 +303,7 @@ class TurnAheadProxyCoordinator:
         )
         prefix = copy.deepcopy(messages) + [copy.deepcopy(observed.assistant_message)]
         auth = self._auth_fingerprint(headers)
-        key = (auth, observed.tool_call_id)
+        key = (auth, adapter.name, observed.tool_call_id)
         previous = self._pending.pop(key, None)
         if previous is not None:
             await self.discard(previous)
@@ -320,12 +338,9 @@ class TurnAheadProxyCoordinator:
                     if len(prediction.output.encode("utf-8")) > 128 * 1024:
                         width = 0
                         break
-                    candidate_body = copy.deepcopy(request_body)
-                    candidate_body["messages"] = copy.deepcopy(prefix) + [{
-                        "role": "tool",
-                        "tool_call_id": observed.tool_call_id,
-                        "content": prediction.output,
-                    }]
+                    candidate_body = adapter.candidate_body(
+                        request_body, prefix, observed, prediction.output
+                    )
                     try:
                         encoded = json.dumps(
                             candidate_body, separators=(",", ":"),
@@ -355,6 +370,7 @@ class TurnAheadProxyCoordinator:
                 candidate_bodies.clear()
 
         pending = _PendingToolTurn(
+            adapter=adapter,
             call=call,
             tool_call_id=observed.tool_call_id,
             assistant_message=copy.deepcopy(observed.assistant_message),
@@ -412,11 +428,10 @@ class TurnAheadProxyCoordinator:
         """Learn the real output and return only an exactly reusable candidate."""
         if self._auth_fingerprint(headers) != pending.auth_fingerprint:
             return None, False, None
-        tool_message = (
-            self._tool_result(request_body, pending.tool_call_id)
+        output = (
+            pending.adapter.tool_result_content(request_body, pending.tool_call_id)
             if request_body is not None else None
         )
-        output = tool_message.get("content") if tool_message is not None else None
         if not isinstance(output, str):
             return None, False, None
         output = canonicalize_pytest_output(output)
@@ -460,19 +475,12 @@ class TurnAheadProxyCoordinator:
                 and canonical_digest(actual_messages[:expected_prefix_length])
                 == pending.prefix_fingerprint
             )
-            normalized_request = copy.deepcopy(request_body)
-            normalized_messages = normalized_request.get("messages")
-            if isinstance(normalized_messages, list):
-                for message in normalized_messages:
-                    if (
-                        isinstance(message, dict)
-                        and message.get("role") == "tool"
-                        and message.get("tool_call_id") == pending.tool_call_id
-                        and isinstance(message.get("content"), str)
-                    ):
-                        message["content"] = canonicalize_pytest_output(message["content"])
+            normalized_request = pending.adapter.normalized_tool_result_request(
+                request_body, pending.tool_call_id, canonicalize_pytest_output
+            )
             reusable = (
-                upstream_path == pending.upstream_path
+                normalized_request is not None
+                and upstream_path == pending.upstream_path
                 and self._header_fingerprint(headers) == pending.header_fingerprint
                 and self._envelope_fingerprint(request_body) == pending.envelope_fingerprint
                 and prefix_matches
@@ -490,6 +498,8 @@ class TurnAheadProxyCoordinator:
         hit: bool,
         output: str | None = None,
     ) -> None:
+        if hit and output is not None:
+            self.remember_session_rewrite(pending, output)
         if pending.branch_count:
             if hit:
                 self.stats["speculative_hits"] += 1
@@ -517,17 +527,37 @@ class TurnAheadProxyCoordinator:
             return
         pending.finished = True
         keep = pending.candidates.get(keep_output) if keep_output is not None else None
-        wasted = len(pending.candidates) - int(keep is not None)
-        if wasted > 0:
-            self.budget.record_wasted_branches(wasted)
-            self.stats["aborted_branches"] += wasted
+        doomed = [candidate for candidate in pending.candidates.values() if candidate is not keep]
+        for candidate in doomed:
+            self._record_wasted(candidate)
         await asyncio.gather(*(
-            self.proxy._cancel_prefetch(candidate)
-            for candidate in pending.candidates.values() if candidate is not keep
+            self.proxy._cancel_prefetch(candidate) for candidate in doomed
         ), return_exceptions=True)
+
+    def _record_wasted(self, candidate: _PrefetchCandidate) -> None:
+        if candidate.waste_recorded:
+            return
+        candidate.waste_recorded = True
+        self.budget.record_wasted_branches(1)
+        self.stats["aborted_branches"] += 1
 
     async def expire(self) -> None:
         now = time.perf_counter()
+        ttl_expired: list[_PrefetchCandidate] = []
+        for pending in self._pending.values():
+            for candidate in pending.candidates.values():
+                if (
+                    not candidate.cancelled
+                    and now - candidate.started_at >= self.proxy.prefetch_ttl_seconds
+                ):
+                    ttl_expired.append(candidate)
+        for candidate in ttl_expired:
+            self._record_wasted(candidate)
+        if ttl_expired:
+            await asyncio.gather(*(
+                self.proxy._cancel_prefetch(candidate) for candidate in ttl_expired
+            ), return_exceptions=True)
+
         expired = [
             key for key, pending in self._pending.items()
             if now - pending.created_at > self.pending_ttl_seconds
@@ -541,11 +571,13 @@ class TurnAheadProxyCoordinator:
         await asyncio.gather(*(self.discard(item) for item in pending), return_exceptions=True)
 
     def summary(self) -> dict[str, float | int]:
-        return dict(self.stats)
+        summary = dict(self.stats)
+        summary["session_rewrites"] = len(self._session_rewrites)
+        return summary
 
 
 class OpenAIChatCompletionsProxy:
-    """Loopback-first proxy for ``POST .../chat/completions``.
+    """Loopback-first proxy for OpenAI Chat Completions and Anthropic Messages.
 
     In addition to transparent pass-through, the proxy can learn strict,
     single-function-tool turns and prefetch one likely continuation. It never
@@ -554,12 +586,11 @@ class OpenAIChatCompletionsProxy:
     Unsupported or mismatched cases use the real upstream request.
 
     ``upstream_base_url`` is an origin plus optional API prefix, e.g.
-    ``https://api.openai.com/v1``. Incoming requests may use either
-    ``/v1/chat/completions`` (normal Base URL usage) or
-    ``/chat/completions``; the configured upstream prefix is retained.
-    Redirects with a ``Location`` are rejected so the client cannot accidentally
-    resend credentials to another origin. Request bodies and speculative SSE
-    buffering have explicit size bounds; response bodies stream with backpressure.
+    ``https://api.openai.com/v1``. The accepted local paths are
+    ``/v1/chat/completions``, ``/chat/completions``, ``/v1/messages``, and
+    ``/messages``; the configured upstream prefix is retained. Redirects with
+    a ``Location`` are rejected. Request bodies and speculative SSE buffering
+    have explicit size bounds; response bodies stream with backpressure.
     """
 
     def __init__(
@@ -580,6 +611,9 @@ class OpenAIChatCompletionsProxy:
         max_speculative_completion_tokens: int = 512,
         max_pending_turns: int = 32,
         pending_ttl_seconds: float = 120.0,
+        prefetch_ttl_ms: int = 10_000,
+        max_session_rewrites: int = 512,
+        enabled_protocols: set[str] | frozenset[str] | None = None,
         adaptive_gate: AdaptiveSpeculationGate | None = None,
         bayesian_model: Any | None = None,
         calibration_auditor: CalibrationAuditor | None = None,
@@ -616,6 +650,13 @@ class OpenAIChatCompletionsProxy:
             raise ValueError("max_concurrent_prefetches must be a positive integer")
         if type(max_prefetch_buffer_bytes) is not int or max_prefetch_buffer_bytes < 1:
             raise ValueError("max_prefetch_buffer_bytes must be a positive integer")
+        if type(prefetch_ttl_ms) is not int or prefetch_ttl_ms < 1:
+            raise ValueError("prefetch_ttl_ms must be a positive integer")
+        if type(max_session_rewrites) is not int or max_session_rewrites < 1:
+            raise ValueError("max_session_rewrites must be a positive integer")
+        protocols = frozenset({"openai", "anthropic"} if enabled_protocols is None else enabled_protocols)
+        if not protocols or not protocols <= {"openai", "anthropic"}:
+            raise ValueError("enabled_protocols must be a non-empty subset of openai and anthropic")
         if not 0 < header_timeout_seconds < float("inf"):
             raise ValueError("header_timeout_seconds must be finite and positive")
         if not 0 < idle_timeout_seconds < float("inf"):
@@ -643,6 +684,8 @@ class OpenAIChatCompletionsProxy:
         self.max_concurrent_requests = max_concurrent_requests
         self.max_concurrent_prefetches = max_concurrent_prefetches
         self.max_prefetch_buffer_bytes = max_prefetch_buffer_bytes
+        self.prefetch_ttl_seconds = prefetch_ttl_ms / 1000.0
+        self.enabled_protocols = protocols
         self.backend_lifecycle_hook = backend_lifecycle_hook
         self._active_prefetches = 0
         self._prefetch_tasks: set[asyncio.Task[None]] = set()
@@ -661,6 +704,7 @@ class OpenAIChatCompletionsProxy:
             max_speculative_completion_tokens=max_speculative_completion_tokens,
             max_pending_turns=max_pending_turns,
             pending_ttl_seconds=pending_ttl_seconds,
+            max_session_rewrites=max_session_rewrites,
         )
 
     @property
@@ -717,7 +761,12 @@ class OpenAIChatCompletionsProxy:
     async def _janitor(self) -> None:
         try:
             while True:
-                await asyncio.sleep(min(5.0, self.coordinator.pending_ttl_seconds))
+                interval = min(
+                    1.0,
+                    max(0.01, self.prefetch_ttl_seconds / 4),
+                    max(0.01, self.coordinator.pending_ttl_seconds / 4),
+                )
+                await asyncio.sleep(interval)
                 await self.coordinator.expire()
         except asyncio.CancelledError:
             raise
@@ -746,10 +795,11 @@ class OpenAIChatCompletionsProxy:
             if method != "POST":
                 await self._reply(client_writer, 405, {"error": "method not allowed"})
                 return
-            upstream_path = self._upstream_request_path(target)
-            if upstream_path is None:
+            route = self._upstream_route(target)
+            if route is None:
                 await self._reply(client_writer, 404, {"error": "unsupported endpoint"})
                 return
+            upstream_path, adapter = route
             if self._semaphore.locked():
                 await self._reply(client_writer, 429, {"error": "proxy capacity exhausted"})
                 return
@@ -780,7 +830,13 @@ class OpenAIChatCompletionsProxy:
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     request_body = None
 
-            pending = self.coordinator.take_pending(request_body, headers)
+            if self.coordinator.rewrite_session_history(request_body, headers, adapter):
+                body = json.dumps(
+                    request_body, separators=(",", ":"),
+                    ensure_ascii=False, allow_nan=False,
+                ).encode("utf-8")
+
+            pending = self.coordinator.take_pending(request_body, headers, adapter)
             if pending is not None:
                 output, _prediction_hit, candidate = await self.coordinator.observe_tool_result(
                     pending, request_body, headers, upstream_path, time.perf_counter()
@@ -818,7 +874,7 @@ class OpenAIChatCompletionsProxy:
 
             observer = None
             if status == 200 and request_body is not None:
-                observer = ChatCompletionResponseObserver(
+                observer = adapter.observer(
                     stream_requested=request_body.get("stream") is True
                 )
             await self._relay_response_body(
@@ -835,7 +891,7 @@ class OpenAIChatCompletionsProxy:
                 )
                 observed = observer.finish(content_type)
                 await self.coordinator.register_assistant_turn(
-                    request_body, headers, upstream_path, observed
+                    request_body, headers, upstream_path, adapter, observed
                 )
         except asyncio.IncompleteReadError:
             if not response_started:
@@ -898,6 +954,7 @@ class OpenAIChatCompletionsProxy:
             prediction=prediction,
             buffer=InFlightSSEBuffer(max_buffer_bytes=self.max_prefetch_buffer_bytes),
             headers_future=loop.create_future(),
+            started_at=time.perf_counter(),
         )
         self._active_prefetches += 1
         candidate.task = asyncio.create_task(
@@ -965,8 +1022,12 @@ class OpenAIChatCompletionsProxy:
             self._active_prefetches = max(0, self._active_prefetches - 1)
 
     async def _cancel_prefetch(self, candidate: _PrefetchCandidate) -> None:
+        if candidate.cancelled:
+            return
+        candidate.cancelled = True
         task = candidate.task
-        if task is not None and task is not asyncio.current_task() and not task.done():
+        was_running = task is not None and task is not asyncio.current_task() and not task.done()
+        if was_running:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._release_prefetch_slot(candidate)
@@ -974,7 +1035,7 @@ class OpenAIChatCompletionsProxy:
             candidate.headers_future.set_result(None)
         await candidate.buffer.abort()
         hook = self.backend_lifecycle_hook
-        if hook is not None and candidate.request_id:
+        if was_running and hook is not None and candidate.request_id:
             try:
                 await asyncio.wait_for(
                     hook.on_preemptive_abort(candidate.request_id), timeout=2.0
@@ -1080,14 +1141,24 @@ class OpenAIChatCompletionsProxy:
             raise ValueError("invalid content length")
         return int(value)
 
-    def _upstream_request_path(self, target: str) -> str | None:
+    def _upstream_route(
+        self, target: str
+    ) -> tuple[str, WireFormatAdapter] | None:
         parsed = urlsplit(target)
         if parsed.scheme or parsed.netloc or parsed.fragment or not parsed.path.startswith("/"):
             return None
-        if parsed.path not in {"/chat/completions", "/v1/chat/completions"}:
+        adapter = None
+        suffix = None
+        for endpoint, candidate_adapter in FORMATS_BY_PATH.items():
+            if candidate_adapter.name not in self.enabled_protocols:
+                continue
+            if parsed.path in {endpoint, f"/v1{endpoint}"}:
+                suffix, adapter = endpoint, candidate_adapter
+                break
+        if suffix is None or adapter is None:
             return None
-        path = f"{self.upstream_prefix}/chat/completions" or "/chat/completions"
-        return f"{path}?{parsed.query}" if parsed.query else path
+        path = f"{self.upstream_prefix}{suffix}" or suffix
+        return (f"{path}?{parsed.query}" if parsed.query else path), adapter
 
     def _write_upstream_request(
         self,
@@ -1189,7 +1260,7 @@ class OpenAIChatCompletionsProxy:
         headers: list[tuple[str, str]],
         *,
         body_buffer: InFlightSSEBuffer | None = None,
-        body_observer: ChatCompletionResponseObserver | None = None,
+        body_observer: Any | None = None,
     ) -> None:
         if status in {204, 304}:
             return
@@ -1232,7 +1303,7 @@ class OpenAIChatCompletionsProxy:
         client_writer: asyncio.StreamWriter | None,
         *,
         body_buffer: InFlightSSEBuffer | None = None,
-        body_observer: ChatCompletionResponseObserver | None = None,
+        body_observer: Any | None = None,
     ) -> None:
         trailer_bytes = 0
         while True:
