@@ -2,7 +2,7 @@
 
 ## Recommendation
 
-Keep `spec-agent` as an opt-in middleware around a harness the developer already uses. Do not create another agent UI or require a Python rewrite. The first useful product should be an **OpenAI-compatible Chat Completions proxy** with strict pass-through behavior, followed by a small `spec-agent wrap <command>` launcher for explicitly supported clients. Add Anthropic Messages and OpenAI Responses as separate protocol adapters only after their contract tests exist. Do not advertise `wrap <any-agent>` yet.
+Keep `spec-agent` as an opt-in middleware around a harness the developer already uses. Do not create another agent UI or require a Python rewrite. The first useful product is an **OpenAI-compatible HTTP proxy** with strict pass-through behavior and a small `spec-agent wrap <command>` launcher for explicitly supported clients. Chat Completions, Anthropic Messages, and stateless OpenAI Responses now have separate protocol adapters and localhost contract tests. The MCP stdio wrapper is a separate observation/learning transport, not an HTTP continuation proxy. Do not advertise `wrap <any-agent>` or named client compatibility without client-specific validation.
 
 Phase A is implemented as a narrow HTTP/1.1 pass-through, with `serve` and `wrap` commands. Later stages added passive tool observation, one bounded exact-match candidate lane, session-prefix-scoped history rewrites, conservative envelope normalization, an Anthropic Messages adapter, and an idle prefetch reaper. Stage 4 adds bounded multi-tool batches only when every tool name is explicitly configured in `parallel_safe_tools`; generalized harness compatibility remains out of scope. The separate `SpecAgentHTTPServer` remains an authenticated local gateway to the Python engine, not an upstream proxy.
 
@@ -10,9 +10,9 @@ Phase A is implemented as a narrow HTTP/1.1 pass-through, with `serve` and `wrap
 
 A proxy can observe a client-managed tool loop without running the harness's tool. It cannot assume that every harness sends tool calls and results through the same HTTP interface:
 
-- Provider protocols differ. Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses have different request bodies, tool-result representations, SSE events, and response framing. A Base URL environment variable is harness-specific and is not a universal compatibility switch.
+- Provider protocols differ. Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses have different request bodies, tool-result representations, SSE events, and response framing. The Responses adapter is limited to stateless `input` requests; requests using `previous_response_id` or server-managed `conversation` state are passed through without observation or speculation. A Base URL environment variable is harness-specific and is not a universal compatibility switch.
 - Some harnesses execute tools internally, use a different endpoint, or do not expose the raw tool result in a later request. Such calls must be pass-through and receive no speculation.
-- An MCP stdio wrapper can observe MCP requests and responses, but does not by itself know which model continuation to prefetch. It is a later integration, not a substitute for a model API proxy.
+- `spec-agent mcp-wrap` transparently relays newline-delimited MCP stdio and can learn correlated `tools/call` outcomes into an opt-in workspace-bound state file. It does not know which model request consumes a tool result and does not prefetch a continuation; it complements, but does not replace, the model API proxy. Shared predictions require the same workspace, state file, exact tool name/arguments, and compatible result text representation.
 - A proxy must never execute a tool. The harness remains the only tool executor. This avoids duplicate tool execution by this component, but does not make harness tools side-effect-free or provide OS isolation.
 - A predicted output is not a correctness guarantee. The current lane compares outputs after the conservative `canonicalize_pytest_output` transform, which removes only a recognized successful pytest-summary duration in supported plain-text or structured envelopes. On an accepted hit, a bounded LRU rewrites only a later historical tool-result string whose credential fingerprint, protocol, ordered tool-ID vector, and preceding-message prefix all match. This is a targeted transcript rewrite, not general history canonicalization, and does not guarantee a provider's opaque KV-cache behavior.
 - Cancellation closes the local speculative stream. It cannot guarantee that the remote provider stops inference or billing. Speculation can use additional inference even when no candidate is ultimately returned.
@@ -42,7 +42,13 @@ spec-agent wrap --upstream https://provider.example/v1 -- my-agent --existing-ar
 
 `wrap` should inherit stdin/stdout/stderr and the terminal, forward signals, preserve the user's API key without logging it, reserve an ephemeral loopback port, set only the documented base-URL variable for the selected adapter, and shut the proxy down when the child exits. It must not guess a provider or silently rewrite unrelated environment variables. A persistent `serve` mode remains useful for IDEs that need a configured Base URL.
 
-A simple MCP command wrapper may later be offered for transparent stdio forwarding/telemetry, but it must be described as an MCP transport wrapper. Do not claim it enables turn-ahead continuation prefetching unless there is a tested association between MCP results and the model request that consumes them.
+The separate MCP observation wrapper is invoked explicitly:
+
+```text
+spec-agent mcp-wrap --workspace . -- server-command --server-arg
+```
+
+It forwards JSON-RPC bytes without modifying protocol stdout, correlates bounded outstanding `tools/call` IDs, and records completed outcomes using the Git-visible workspace fingerprint. Its default Bayesian state file is private and workspace-path-isolated under the user's state directory; use `--state-file` to share an explicitly selected file with `spec-agent serve --workspace . --bayesian-state-file PATH`. This is an observation cache only: MCP cannot identify the target model request consuming a result, so no continuation is prefetched. Persistent state may contain tool arguments and outcomes; protect and retain it accordingly. Keep an explicit state file outside the fingerprinted workspace to avoid the state file changing its own workspace digest.
 
 ## Proxy architecture
 
@@ -114,7 +120,7 @@ One selected prediction can launch a bounded candidate request after a single to
 
 ### Phase E — Additional protocols and MCP
 
-Anthropic Messages now has a separate narrow adapter and localhost contract tests for client-managed single and bounded parallel `tool_use`/`tool_result` turns. Expand its event-shape and real-client coverage before naming compatible harnesses. OpenAI Responses and MCP remain future adapters, each requiring separate schemas and end-to-end contract tests. Track compatibility by harness version, endpoint, model, tool mode, streaming behavior, and auth mode; unsupported combinations stay pass-through-only.
+Anthropic Messages and stateless OpenAI Responses now have separate adapters with localhost JSON/SSE contract tests for client-managed tool turns. Responses requests carrying `previous_response_id`/`conversation` state bypass observation and speculation. `mcp-wrap` is an independent newline-delimited JSON-RPC stdio relay with bounded ID correlation, byte-preserving forwarding, and optional workspace-fingerprinted Bayesian persistence. Expand parser-shape, error, server lifecycle, and named real-client coverage before advertising Codex CLI or any other harness compatibility. Track compatibility by client version, endpoint, model, tool mode, streaming behavior, state mode, and auth mode; unsupported combinations stay pass-through-only.
 
 ## Measurement protocol
 
@@ -124,4 +130,4 @@ Before reporting benefit, compare the same harness, model, tool approvals, promp
 
 ## Current repository status
 
-The project has an engine, adaptive gate, Bayesian outcome model, calibration auditor, episode budgets, authenticated local engine gateway, and an experimental HTTP/1.1 proxy for OpenAI Chat Completions and a narrow Anthropic Messages subset. The proxy supports single-tool and explicitly allowlisted parallel batches (default maximum 4), one top-1 joint candidate vector, exact ordered-ID/envelope verification, atomic all-hit history rewrites, JSON/text pytest envelope normalization, idle-prefetch TTL cancellation, and optional `wrap --summary` counters. The opt-in live benchmark is not run by tests and makes no performance claim. OpenAI Responses and other harness-specific variations remain unsupported; no named harness/client compatibility or end-to-end speedup is established. Broader failure/concurrency/resource-limit tests and validation against specifically named harness versions remain necessary.
+The project has an engine, adaptive gate, Bayesian outcome model, calibration auditor, episode budgets, authenticated local engine gateway, HTTP/1.1 adapters for Chat Completions, Anthropic Messages, and stateless Responses, plus an MCP stdio observation wrapper. HTTP parallel batches require an explicit allowlist (default empty), obey `max_parallel_tools` (default 4), use one top-1 joint candidate, verify ordered IDs/envelopes, and rewrite history atomically only on all-hit. Workspace-bound persistent prediction state can be shared between `mcp-wrap` and the HTTP proxy when configured with the same workspace and state path. The opt-in live benchmark is not run by tests and makes no performance claim. Named Codex CLI/other harness compatibility and end-to-end speedup remain unestablished; more lifecycle, malformed-input, resource-limit, and real-client validation is required.

@@ -17,6 +17,16 @@ class WireFormatAdapter(Protocol):
     """Small protocol surface used by shared turn-ahead coordination."""
 
     name: str
+    protocol_name: str
+    history_key: str
+
+    def eligible_request(self, request_body: dict[str, Any]) -> bool: ...
+
+    def history_items(self, request_body: dict[str, Any]) -> list[dict[str, Any]] | None: ...
+
+    def assistant_prefix(
+        self, request_body: dict[str, Any], assistant_message: Any
+    ) -> list[dict[str, Any]] | None: ...
 
     def observer(self, *, stream_requested: bool): ...
 
@@ -80,6 +90,23 @@ class WireFormatAdapter(Protocol):
 
 class OpenAIChatFormat:
     name = "openai"
+    protocol_name = "openai"
+    history_key = "messages"
+
+    def eligible_request(self, request_body: dict[str, Any]) -> bool:
+        return True
+
+    def history_items(self, request_body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        messages = request_body.get(self.history_key)
+        return messages if isinstance(messages, list) and all(isinstance(item, dict) for item in messages) else None
+
+    def assistant_prefix(
+        self, request_body: dict[str, Any], assistant_message: Any
+    ) -> list[dict[str, Any]] | None:
+        messages = self.history_items(request_body)
+        if messages is None or not isinstance(assistant_message, dict):
+            return None
+        return copy.deepcopy(messages) + [copy.deepcopy(assistant_message)]
 
     def observer(self, *, stream_requested: bool):
         return ChatCompletionResponseObserver(stream_requested=stream_requested)
@@ -268,6 +295,23 @@ class OpenAIChatFormat:
 
 class AnthropicMessagesFormat:
     name = "anthropic"
+    protocol_name = "anthropic"
+    history_key = "messages"
+
+    def eligible_request(self, request_body: dict[str, Any]) -> bool:
+        return True
+
+    def history_items(self, request_body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        messages = request_body.get(self.history_key)
+        return messages if isinstance(messages, list) and all(isinstance(item, dict) for item in messages) else None
+
+    def assistant_prefix(
+        self, request_body: dict[str, Any], assistant_message: Any
+    ) -> list[dict[str, Any]] | None:
+        messages = self.history_items(request_body)
+        if messages is None or not isinstance(assistant_message, dict):
+            return None
+        return copy.deepcopy(messages) + [copy.deepcopy(assistant_message)]
 
     def observer(self, *, stream_requested: bool):
         return AnthropicMessagesResponseObserver(stream_requested=stream_requested)
@@ -477,9 +521,181 @@ class AnthropicMessagesFormat:
         return False
 
 
+class OpenAIResponsesFormat:
+    """Stateless OpenAI Responses input/output item adapter."""
+
+    name = "openai-responses"
+    protocol_name = "openai"
+    history_key = "input"
+
+    def eligible_request(self, request_body: dict[str, Any]) -> bool:
+        # Server-managed continuation state cannot be cloned or verified as a
+        # complete request prefix; keep these requests strictly pass-through.
+        return not any(
+            key in request_body for key in ("previous_response_id", "conversation", "conversation_id")
+        )
+
+    def history_items(self, request_body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        items = request_body.get(self.history_key)
+        return items if isinstance(items, list) and all(isinstance(item, dict) for item in items) else None
+
+    def assistant_prefix(
+        self, request_body: dict[str, Any], assistant_message: Any
+    ) -> list[dict[str, Any]] | None:
+        items = self.history_items(request_body)
+        if items is None or not isinstance(assistant_message, list) or any(
+            not isinstance(item, dict) for item in assistant_message
+        ):
+            return None
+        return copy.deepcopy(items) + copy.deepcopy(assistant_message)
+
+    def observer(self, *, stream_requested: bool):
+        from spec_agent.proxy_turn import ResponsesAPIResponseObserver
+        return ResponsesAPIResponseObserver(stream_requested=stream_requested)
+
+    def referenced_tool_call_ids(self, request_body: dict[str, Any]) -> list[str]:
+        result: list[str] = []
+        items = request_body.get("input")
+        if not isinstance(items, list):
+            return result
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") in {"function_call", "function_call_output"}:
+                call_id = item.get("call_id")
+                if isinstance(call_id, str):
+                    result.append(call_id)
+        return result
+
+    def tool_result_content(self, request_body: dict[str, Any], call_id: str) -> str | None:
+        observations = self.tool_result_observations(request_body)
+        return observations.get(call_id)
+
+    def tool_result_observations(self, request_body: dict[str, Any]) -> dict[str, str]:
+        observations: dict[str, str] = {}
+        items = request_body.get("input")
+        if not isinstance(items, list):
+            return observations
+        for item in reversed(items):
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                break
+            call_id = item.get("call_id")
+            output = item.get("output")
+            if isinstance(call_id, str) and isinstance(output, str):
+                observations[call_id] = output
+        return observations
+
+    def tool_result_outputs(
+        self, request_body: dict[str, Any], call_ids: tuple[str, ...]
+    ) -> tuple[str, ...] | None:
+        items = request_body.get("input")
+        if not isinstance(items, list) or len(items) < len(call_ids):
+            return None
+        trailing = items[-len(call_ids):]
+        if any(
+            not isinstance(item, dict) or item.get("type") != "function_call_output"
+            or item.get("call_id") != call_id or not isinstance(item.get("output"), str)
+            for item, call_id in zip(trailing, call_ids)
+        ):
+            return None
+        return tuple(item["output"] for item in trailing)
+
+    def candidate_batch_body(
+        self,
+        request_body: dict[str, Any],
+        prefix: list[dict[str, Any]],
+        assistant_message: Any,
+        tool_call_ids: tuple[str, ...],
+        outputs: tuple[str, ...],
+    ) -> dict[str, Any]:
+        if len(tool_call_ids) != len(outputs):
+            raise ValueError("parallel tool IDs and outputs must have equal lengths")
+        body = copy.deepcopy(request_body)
+        body["input"] = copy.deepcopy(prefix) + [
+            {"type": "function_call_output", "call_id": call_id, "output": output}
+            for call_id, output in zip(tool_call_ids, outputs)
+        ]
+        return body
+
+    def normalized_tool_result_batch(
+        self,
+        request_body: dict[str, Any],
+        tool_call_ids: tuple[str, ...],
+        normalize: Callable[[str], str],
+    ) -> dict[str, Any] | None:
+        outputs = self.tool_result_outputs(request_body, tool_call_ids)
+        if outputs is None:
+            return None
+        body = copy.deepcopy(request_body)
+        for item, output in zip(body["input"][-len(tool_call_ids):], outputs):
+            item["output"] = normalize(output)
+        return body
+
+    def rewrite_history_results(
+        self,
+        request_body: dict[str, Any],
+        tool_call_ids: tuple[str, ...],
+        prefix_digest: str,
+        contents: tuple[str, ...],
+    ) -> bool:
+        from spec_agent.proxy_turn import canonical_digest
+
+        items = request_body.get("input")
+        if not isinstance(items, list) or len(tool_call_ids) != len(contents):
+            return False
+        for start in range(len(items) - len(tool_call_ids) + 1):
+            if canonical_digest(items[:start]) != prefix_digest:
+                continue
+            trailing = items[start:start + len(tool_call_ids)]
+            if any(
+                not isinstance(item, dict) or item.get("type") != "function_call_output"
+                or item.get("call_id") != call_id or not isinstance(item.get("output"), str)
+                for item, call_id in zip(trailing, tool_call_ids)
+            ):
+                continue
+            for item, content in zip(trailing, contents):
+                item["output"] = content
+            return True
+        return False
+
+    def candidate_body(
+        self,
+        request_body: dict[str, Any],
+        prefix: list[dict[str, Any]],
+        turn: ObservedToolTurn,
+        output: str,
+    ) -> dict[str, Any]:
+        return self.candidate_batch_body(
+            request_body, prefix, turn.assistant_message,
+            (turn.tool_call_id,), (output,),
+        )
+
+    def normalized_tool_result_request(
+        self,
+        request_body: dict[str, Any],
+        call_id: str,
+        normalize: Callable[[str], str],
+    ) -> dict[str, Any] | None:
+        outputs = self.tool_result_outputs(request_body, (call_id,))
+        if outputs is None:
+            return None
+        return self.normalized_tool_result_batch(request_body, (call_id,), normalize)
+
+    def rewrite_history_result(
+        self,
+        request_body: dict[str, Any],
+        call_id: str,
+        prefix_digest: str,
+        content: str,
+    ) -> bool:
+        return self.rewrite_history_results(request_body, (call_id,), prefix_digest, (content,))
+
+
 OPENAI_FORMAT = OpenAIChatFormat()
 ANTHROPIC_FORMAT = AnthropicMessagesFormat()
+OPENAI_RESPONSES_FORMAT = OpenAIResponsesFormat()
 FORMATS_BY_PATH = {
     "/chat/completions": OPENAI_FORMAT,
     "/messages": ANTHROPIC_FORMAT,
+    "/responses": OPENAI_RESPONSES_FORMAT,
 }
