@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Status](https://img.shields.io/badge/status-research_prototype-orange.svg)]()
 
-`spec-agent` is an experimental runtime that overlaps a predicted tool response and a target model's next continuation with the real tool call. A verification gate accepts or rejects the prediction; misses are recomputed using the real output.
+`spec-agent` is an experimental runtime that overlaps a predicted tool response and a target model's next continuation with the real tool call. A verification gate accepts or rejects the prediction; misses are recomputed using the real output. A hit can reduce one agent's critical-path wait when prediction plus continuation completes before the tool. It does not imply that the GPU would otherwise be idle—serving systems may schedule other requests—or guarantee a task-level speedup.
 
 > **Honest scope:** this repository includes real subprocess benchmarks and an optional full live-model benchmark. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in tool trace is a measurement from one environment, and its replay predictor is a warm exact-output cache—not a learned world model. The runtime snapshots Python history; it does not implement provider KV-cache rollback.
 
