@@ -12,7 +12,6 @@ import asyncio
 import hashlib
 import json
 import platform
-import re
 import statistics
 import subprocess
 import sys
@@ -23,7 +22,12 @@ from typing import Any
 
 from spec_agent.core.engine import ToolCall
 from spec_agent.core.verifier import VerificationGate
-from spec_agent.tools import ObservedOutputCache, SubprocessTool
+from spec_agent.tools import (
+    ObservedOutputCache,
+    SubprocessTool,
+    canonicalize_pytest_output,
+    pytest_outcome_counts,
+)
 
 
 COMMANDS: dict[str, tuple[str, ...]] = {
@@ -48,15 +52,10 @@ def percentile95(values: list[float]) -> float:
 
 
 def pytest_outcome(output: str) -> dict[str, int] | None:
-    """Extract pytest result counts, deliberately ignoring elapsed-time text."""
+    """Coarse pass-state comparison, retained as a diagnostic-only metric."""
     if not output.startswith("exit_code: 0\n"):
         return None
-    counts = {
-        status: int(count)
-        for count, status in re.findall(
-            r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b", output
-        )
-    }
+    counts = pytest_outcome_counts(output)
     return counts if counts and counts.get("passed", 0) > 0 else None
 
 
@@ -94,6 +93,7 @@ async def run(root: Path, iterations: int) -> dict[str, Any]:
         sequential: list[float] = []
         speculative: list[float] = []
         matches = 0
+        canonical_matches = 0
         semantic_matches = 0
         output_hashes: set[str] = set()
         for _ in range(iterations):
@@ -106,6 +106,11 @@ async def run(root: Path, iterations: int) -> dict[str, Any]:
             actual, predicted = await asyncio.gather(tool(call), cache(call, []))
             speculative.append(time.perf_counter() - start)
             matches += VerificationGate.verify(predicted, actual, "exact")
+            canonical_matches += VerificationGate.verify(
+                canonicalize_pytest_output(predicted),
+                canonicalize_pytest_output(actual),
+                "exact",
+            )
             semantic_matches += semantically_equivalent(name, predicted, actual)
             output_hashes.add(hashlib.sha256(actual.encode()).hexdigest())
             # Keep the cache synchronized if the repository changes mid-run.
@@ -118,10 +123,14 @@ async def run(root: Path, iterations: int) -> dict[str, Any]:
             "prediction_source": "cached output from one prior real command execution",
             "prediction_matches": matches,
             "prediction_accuracy": matches / iterations,
-            "semantic_matches": semantic_matches,
-            "semantic_match_rate": semantic_matches / iterations,
-            "semantic_match_policy": (
-                "equal pytest outcome counts with exit_code=0" if name == "pytest_suite" else "byte-exact string equality"
+            "canonical_exact_matches": canonical_matches,
+            "canonical_exact_match_rate": canonical_matches / iterations,
+            "canonicalization_policy": "duration-only on successful recognized pytest summary; otherwise identity",
+            "outcome_only_matches": semantic_matches,
+            "outcome_only_match_rate": semantic_matches / iterations,
+            "outcome_only_policy": (
+                "equal pytest outcome counts with exit_code=0; diagnostic only"
+                if name == "pytest_suite" else "byte-exact string equality"
             ),
             "output_sha256_values": sorted(output_hashes),
             "sequential_samples_seconds": sequential,
@@ -169,10 +178,10 @@ def markdown_report(report: dict[str, Any]) -> str:
         "- Execution: actual subprocess calls; test run disables bytecode and pytest cache writes; no artificial delays",
         "- Scope: tool-only; target-model latency is not included",
         "",
-        "This is a low-repetition trace from one environment with no confidence intervals; small median differences may be process noise, not a causal speedup. The predictor is an exact-output cache primed by a prior real execution, not a learned model. The overlap mode excludes target-model continuation, so these figures are not end-to-end STE or SWE-bench results.",
+        "This is a low-repetition trace from one environment with no confidence intervals; small median differences may be process noise, not a causal speedup. The predictor is an exact-output cache primed by a prior real execution, not a learned model. Canonical exact matches apply only the documented pass-summary duration projection; outcome-only matches are a coarse diagnostic that is not used for acceptance. The overlap mode excludes target-model continuation, so these figures are not end-to-end STE or SWE-bench results.",
         "",
-        "| Tool | Sequential median (ms) | Tool + cache median (ms) | Exact matches | Semantic matches |",
-        "|---|---:|---:|---:|---:|",
+        "| Tool | Sequential median (ms) | Tool + cache median (ms) | Raw exact | Canonical exact | Outcome-only |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for item in report["results"]:
         seq = item["sequential_real_tool"]["median_seconds"] * 1000
@@ -180,7 +189,8 @@ def markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{item['tool']}` | {seq:.3f} | {spec:.3f} | "
             f"{item['prediction_matches']}/{item['runs_per_mode']} | "
-            f"{item['semantic_matches']}/{item['runs_per_mode']} |"
+            f"{item['canonical_exact_matches']}/{item['runs_per_mode']} | "
+            f"{item['outcome_only_matches']}/{item['runs_per_mode']} |"
         )
     lines += ["", "Raw samples and output hashes are in the paired JSON file.", ""]
     return "\n".join(lines)

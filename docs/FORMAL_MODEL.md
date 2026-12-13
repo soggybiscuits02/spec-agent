@@ -129,19 +129,30 @@ Let an application define an extractor
 \alpha(o)=\langle exit\_code, schema\_signature, semantic\_payload\rangle,
 \]
 
-and a deterministic canonical serializer `enc`. Define the equivalence relation
+and a deterministic canonical serializer `enc`. For the bundled pytest projection, define
+
+\[
+\mathcal{C}(o)=\begin{cases}
+\text{remove recognized summary duration} & \text{if exit}=0\text{ and a passing summary is parsed},\\
+o & \text{otherwise},
+\end{cases}
+\qquad
+\alpha^*(o)=\langle exit(o), schema(o), \mathcal{C}(o)\rangle.
+\]
+
+Define the equivalence relation
 
 \[
 o_1 \sim_\alpha o_2 \iff \alpha(o_1)=\alpha(o_2).
 \]
 
-The `abstract` verifier requires an extractor that returns an `AbstractToolState`. Importantly, the engine passes `enc(α(o_hat))` to the speculative target continuation and `enc(α(o))` to both the sequential and corrective target continuations. It does not pass the original raw output in ASV mode.
+The `abstract` verifier requires an extractor that returns an `AbstractToolState`. Importantly, the engine passes `enc(α(o_hat))` to the speculative target continuation and `enc(α(o))` to both the sequential and corrective target continuations. It does not pass the original raw output in ASV mode. The benchmark's opt-in pytest projection removes only the trailing duration on a recognized successful summary line. All other passing-run stdout/stderr is retained. On any nonzero exit or unrecognized/failed summary, the projector is the identity and the full raw diagnostic output is preserved.
 
 **Proposition (policy-input equivalence under ASV).** If the extractor is deterministic, `o_hat ~_α o`, the prior history and tool call are equal, and both branches use the same target model and configuration, then the target receives identical serialized prompts in the speculative and real-output branches. Therefore their next-token probability distributions are equal, assuming the target's distribution is a function only of that prompt and configuration. If decoding is deterministic, the generated continuation is equal as well.
 
 **Proof.** By the equivalence assumption, `α(o_hat)=α(o)`. Deterministic canonical serialization gives `enc(α(o_hat))=enc(α(o))`. The engine appends these equal strings to the same prior history and tool-call record, so the complete model prompts are identical. A prompt-conditioned target policy under equal configuration therefore defines the same probability distribution over next tokens and, by autoregressive induction, the same distribution over continuations. A deterministic decoder returns the same continuation. ∎
 
-This proposition is about **policy-input/distribution invariance**, not semantic correctness. It does not prove that `α` preserves every fact needed for a task, that the abstract state is true, or that task reward is unchanged. A faulty or lossy extractor can erase relevant evidence. The `pytest` benchmark's outcome-count abstraction deliberately ignores elapsed-time text; that is appropriate only for tasks where timing is irrelevant. The checked-in 10/10 result is a single replay-cache trace, not a general acceptance-rate estimate.
+This proposition is about **policy-input/distribution invariance relative to the same canonicalized sequential pipeline**, not equivalence to an unnormalized legacy agent and not semantic correctness. It does not prove that `α` preserves every fact needed for a task, that the abstract state is true, or that task reward is unchanged. A faulty or lossy extractor can erase relevant evidence. The included pytest projection preserves counts, warnings, failures, and all other output but deliberately drops the recognized successful-summary duration; use it only if the target should not condition on that timing. The checked-in canonical-match result is one replay-cache trace, not a general acceptance-rate estimate. The conservative failure identity protects diagnostics but may produce misses when volatile text differs on failures.
 
 The exact-output theorem above remains a special case when `α` is the identity. For JSON, prefix, or callback-only semantic checks, equivalent verifier outcomes alone are insufficient unless both branches also feed the same canonical observation to the target.
 

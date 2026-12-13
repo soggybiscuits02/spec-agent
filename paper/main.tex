@@ -47,7 +47,16 @@ An application-defined extractor maps raw outputs to
 \[
 \alpha(o)=\langle e,\sigma,z\rangle,
 \]
-where $e$ is an exit status, $\sigma$ a schema/version signature, and $z$ a JSON-compatible semantic payload. Define $o_1\sim_\alpha o_2$ iff $\alpha(o_1)=\alpha(o_2)$ under type-aware structural equality.
+where $e$ is an exit status, $\sigma$ a schema/version signature, and $z$ a JSON-compatible payload. For the pytest example, the boundary projection is
+\[
+\mathcal{C}(o)=\begin{cases}
+\operatorname{removeSummaryDuration}(o) & \text{if exit}(o)=0\text{ and a passing summary is recognized},\\
+o & \text{otherwise},
+\end{cases}
+\qquad
+\alpha^*(o)=\langle \text{exit}(o),\text{schema}(o),\mathcal{C}(o)\rangle.
+\]
+The duration transform touches only the recognized final summary line; failures and unrecognized output are unchanged. Define $o_1\sim_\alpha o_2$ iff $\alpha(o_1)=\alpha(o_2)$ under type-aware structural equality.
 \end{definition}
 
 In ASV mode, the runtime serializes $\alpha(\hat{o})$ and feeds that canonical representation to the speculative target continuation. The sequential and corrective paths serialize $\alpha(o)$ in the same way. This canonicalization is essential: a Boolean comparator that accepts two different raw strings, while still feeding the raw strings to the target, does not establish policy-input invariance.
@@ -59,7 +68,7 @@ Assume a deterministic extractor and canonical serializer, equal prior history a
 By $\hat{o}\sim_\alpha o$, the extracted state values are equal. Deterministic serialization therefore produces the same observation string on both branches. Appending that string to the equal history and tool-call record yields identical prompts. A prompt-conditioned policy with the same configuration assigns the same next-token distribution; autoregressive induction gives the same continuation distribution. Under deterministic decoding the output is identical.
 \end{proof}
 
-This proposition is not a task-quality theorem. It does not show that $\alpha$ retains every fact needed by an agent, that a predicted state is true, or that a task reward is preserved. A lossy abstraction can make prompts equal while erasing important evidence. For the repository's pytest example, the abstract payload includes exit code and outcome counts while ignoring elapsed-time text; this is appropriate only when timing is irrelevant to the downstream decision.
+This proposition concerns equivalence to a sequential baseline using the same canonicalization; it is not equivalence to an unnormalized legacy agent or a task-quality theorem. It does not show that $\alpha$ retains every fact needed by an agent, that a predicted state is true, or that a task reward is preserved. A lossy abstraction can make prompts equal while erasing important evidence. The repository's pytest projection is asymmetric: on a recognized successful summary it removes only the trailing duration and retains the remaining output; on nonzero exit or an unrecognized/failed summary it is the identity and preserves the complete raw output. This still assumes that the removed duration is irrelevant to the downstream decision.
 
 \section{Adaptive Cost Gate}
 
@@ -77,7 +86,7 @@ The implementation estimates tool, predictor, continuation, and miss-recovery la
 
 The Python runtime executes one real tool call, one speculative predictor call, and a candidate continuation concurrently. A miss discards the candidate history and recomputes with the actual observation. The transaction manager snapshots Python message history only. Prefix caching may be available in some serving engines, but provider counters do not establish pinned KV blocks, branch rollback, or an $O(|o|)$ restore cost.
 
-The checked-in report\footnote{\url{../benchmarks/results/real_tool_benchmark_2026-12-13.md}} measures real subprocesses in one environment, including a pytest suite. A warm cache is used as a predictor baseline. In the captured trace, pytest had a 249.085 ms sequential median and a 249.211 ms tool-plus-cache median; exact output matched 5/10 runs, while an outcome-count comparison matched 10/10. The overlap measurement excludes target-model calls and has no confidence interval. It must not be interpreted as an end-to-end STE speedup or a learned-model accuracy result.
+The checked-in report\footnote{\url{../benchmarks/results/real_tool_benchmark_2026-12-13.md}} measures real subprocesses in one environment, including a pytest suite. A warm cache is used as a predictor baseline. In the captured trace, pytest had a 246.851 ms sequential median and a 247.672 ms tool-plus-cache median; raw output matched 6/10 runs and duration-only canonical output matched 10/10. The coarser outcome-count comparator also matched 10/10 but is not used by the runtime verifier. The overlap measurement excludes target-model calls and has no confidence interval. It must not be interpreted as an end-to-end STE speedup or a learned-model accuracy result.
 
 A separate opt-in runner compares sequential, always-speculative, and adaptive modes against configured OpenAI-compatible target and world models. It has not been run as part of this report because it requires a live endpoint. A proper evaluation should report raw traces, model and serving versions, hit/miss costs, tail latency, task quality, and inference spend on a representative agent benchmark.
 

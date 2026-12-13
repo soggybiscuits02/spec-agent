@@ -363,3 +363,60 @@ def test_abstract_state_verification_canonicalizes_target_context():
         assert target_observations[0] == target_observations[1]
         assert speculative_history == sequential_history
     asyncio.run(run())
+
+
+def test_pytest_canonicalization_only_removes_passing_summary_duration():
+    from spec_agent.tools import canonicalize_pytest_output
+
+    one = "exit_code: 0\nstdout:\nwarning: retained\n23 passed in 0.24s\nstderr:\n"
+    two = "exit_code: 0\nstdout:\nwarning: retained\n23 passed in 0.25s\nstderr:\n"
+    expected = "exit_code: 0\nstdout:\nwarning: retained\n23 passed\nstderr:\n"
+    assert canonicalize_pytest_output(one) == expected
+    assert canonicalize_pytest_output(two) == expected
+    assert canonicalize_pytest_output(canonicalize_pytest_output(one)) == expected
+
+    failed = "exit_code: 1\nstdout:\nFAILED test_x.py::test_y\ntraceback line\n1 failed in 0.24s\nstderr:\n"
+    assert canonicalize_pytest_output(failed) == failed
+
+    no_summary = "exit_code: 0\nstdout:\ncustom command output in 0.24s\nstderr:\n"
+    assert canonicalize_pytest_output(no_summary) == no_summary
+
+
+def test_asv_mismatch_preserves_full_pytest_failure_output_for_recovery():
+    import json
+    import runpy
+    from pathlib import Path
+
+    from spec_agent.core.engine import SpeculativeAgentEngine
+
+    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_agent_benchmark.py"
+    abstract_state = runpy.run_path(str(benchmark_path))["benchmark_abstract_state"]
+    predicted = "exit_code: 0\nstdout:\n24 passed in 0.02s\nstderr:\n"
+    failure = (
+        "exit_code: 1\nstdout:\nFAILED tests/test_auth.py::test_token\n"
+        "Traceback (most recent call last):\n  AssertionError: token rejected\n"
+        "1 failed in 0.03s\nstderr:\n"
+    )
+
+    async def run():
+        seen = []
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                seen.append(history[-1]["content"])
+                return {"content": "diagnostic received"}
+            return {"tool": "pytest_suite", "args": {}}
+        async def world(call, history):
+            return predicted
+        async def tool(call):
+            return failure
+
+        engine = SpeculativeAgentEngine(
+            target, world, verification_mode="abstract", abstract_state_extractor=abstract_state
+        )
+        result, _, verified = await engine.execute_step_speculative([], tool)
+        assert not verified
+        state = json.loads(seen[-1])
+        assert state["exit_code"] == 1
+        assert state["semantic_payload"]["raw_output"] == failure
+        assert result[-2]["content"] == seen[-1]
+    asyncio.run(run())

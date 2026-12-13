@@ -26,6 +26,7 @@
 - `core.memory`: isolated history snapshots with one-shot transaction state. Provider KV-cache state is not included.
 - `models.local_vllm`: async OpenAI-compatible target and world-model adapters. These depend on the optional OpenAI SDK, support compatible local vLLM endpoints, and retain optional provider token/cache counters when returned. Counters are telemetry, not cache correctness proofs.
 - `tools.subprocess`: guarded subprocess execution. Only named, application-registered command builders can execute; there is no shell interpolation.
+- `tools.canonicalize`: opt-in pytest summary-duration projection. It is identity for nonzero exit codes and preserves the full failure output.
 - `tools.output_cache`: exact replay world model useful for a warm-cache upper-bound measurement. It is not a learned predictor.
 
 ## Data flow and failures

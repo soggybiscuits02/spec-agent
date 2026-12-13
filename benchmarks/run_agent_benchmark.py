@@ -20,7 +20,7 @@ from spec_agent import AbstractToolState
 from spec_agent.core.engine import SpeculativeAgentEngine
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.models.local_vllm import OpenAICompatibleTarget, OpenAICompatibleWorldModel
-from spec_agent.tools import SubprocessTool
+from spec_agent.tools import SubprocessTool, canonicalize_pytest_output, pytest_outcome_counts
 
 
 TOOL_BUILDERS = {
@@ -41,34 +41,35 @@ SYSTEM_PROMPT = (
 )
 
 
-def _pytest_counts(output: str) -> dict[str, int] | None:
-    counts = {
-        status: int(count)
-        for count, status in re.findall(
-            r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b", output
-        )
-    }
-    return counts or None
-
-
 def _pytest_summary(output: str) -> dict[str, int] | None:
     if not output.startswith("exit_code: 0\n"):
         return None
-    counts = _pytest_counts(output)
-    return counts if counts and counts.get("passed", 0) > 0 else None
-
+    counts = pytest_outcome_counts(output)
+    failure_statuses = {"failed", "error", "errors", "xpassed"}
+    if not counts or counts.get("passed", 0) == 0:
+        return None
+    if any(counts.get(status, 0) for status in failure_statuses):
+        return None
+    return counts
 
 
 def benchmark_abstract_state(output: str) -> AbstractToolState:
-    """Canonicalize subprocess output; pytest timing text is not in its state."""
+    """Canonicalize only passing pytest summary time; preserve failure bytes."""
     match = re.match(r"\Aexit_code: (-?\d+)\nstdout:\n(.*)\nstderr:\n(.*)\Z", output, re.DOTALL)
     if match is None:
         return AbstractToolState(None, "raw-text-v1", {"text": output})
 
     exit_code = int(match.group(1))
-    pytest_counts = _pytest_counts(output)
-    if pytest_counts is not None:
-        return AbstractToolState(exit_code, "pytest-outcomes-v1", pytest_counts)
+    if _pytest_summary(output) is not None:
+        canonical = canonicalize_pytest_output(output)
+        return AbstractToolState(
+            exit_code,
+            "pytest-success-canonical-v1",
+            {"canonical_output": canonical},
+        )
+    if exit_code != 0:
+        # No normalization on failures: preserve complete diagnostics verbatim.
+        return AbstractToolState(exit_code, "subprocess-failure-raw-v1", {"raw_output": output})
     return AbstractToolState(
         exit_code,
         "subprocess-output-v1",

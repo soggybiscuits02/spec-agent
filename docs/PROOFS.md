@@ -55,6 +55,12 @@ This value is strictly positive iff `E+R-A > O+(1-p)B`, the break-even inequalit
 
 **Proof.** The engine invokes the configured extractor on each raw output and serializes the resulting state with `AbstractToolState.to_observation()`. The serializer sorts object keys and uses a deterministic compact JSON representation. Equal state fields therefore serialize to identical strings. Both engine paths append that serialized observation to the same prior history and tool-call record before invoking the target. ∎
 
+## Lemma 8 — Built-in pytest canonicalization is identity on failures
+
+**Claim.** For a parsed subprocess envelope with nonzero exit code, `canonicalize_pytest_output` returns the original output string byte-for-byte.
+
+**Proof.** The function parses the envelope and tests `exit_code != 0` before locating or rewriting a summary line. On that branch it returns the original `output` object directly. If the envelope is malformed, it also returns the input unchanged. Therefore the built-in transform does not strip or rewrite failure output. The live ASV extractor places nonzero-exit output in its raw-output payload. This is an implementation property of the bundled pytest transform; arbitrary caller-supplied extractors have no such guarantee. ∎
+
 ## Corollary — Conditional accepted continuation identity
 
 Suppose the exact-mode verifier accepts, or ASV extracts equal states; the target is deterministic and stateless with respect to hidden state; and both candidate and sequential calls receive the same complete history and model configuration. Under exact mode, Lemma 5 gives identical tool strings. Under ASV, Lemma 7 gives identical canonical observations. The target therefore receives identical prompts and defines the same next-token distribution; a deterministic decoder returns the same continuation. This is input/distribution invariance, not proof that the abstraction preserved all task-relevant information or task reward.
