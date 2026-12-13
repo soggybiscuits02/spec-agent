@@ -1,13 +1,13 @@
 {
-  "benchmark": "real-read-only-subprocess-and-exact-replay-cache",
-  "measured_at_utc": "2026-12-13T05:25:49.168621+00:00",
+  "benchmark": "real-repository-subprocess-and-exact-replay-cache",
+  "measured_at_utc": "2026-12-13T06:02:02.113874+00:00",
   "repository_root": ".",
-  "source_revision": "87d764d45b94b5a7d2ad6d531dfcf11ca3feb11f",
+  "source_revision": "676277c445cf6b9c005f0ce53b4703bdb33a8468",
   "working_tree_dirty": true,
   "platform": "Linux-6.1.158+-x86_64-with-glibc2.36",
   "python_version": "3.11.2",
   "iterations_per_command_per_mode": 10,
-  "commands_are_read_only": true,
+  "commands_are_read_mostly": true,
   "artificial_delays": false,
   "target_model_included": false,
   "limitations": [
@@ -28,46 +28,52 @@
       "prediction_source": "cached output from one prior real command execution",
       "prediction_matches": 10,
       "prediction_accuracy": 1.0,
+      "canonical_exact_matches": 10,
+      "canonical_exact_match_rate": 1.0,
+      "canonicalization_policy": "duration-only on successful recognized pytest summary; otherwise identity",
+      "outcome_only_matches": 10,
+      "outcome_only_match_rate": 1.0,
+      "outcome_only_policy": "byte-exact string equality",
       "output_sha256_values": [
-        "bd1b5ad6deeae7fdb3b9d4437f360bec991fab3401837557e43caf58abc7fdd7"
+        "533fcdcbb9a5fdd28f77bd6d0cb6d8a14d7a32faf9912b5a5ae9c189b361c83a"
       ],
       "sequential_samples_seconds": [
-        0.002368649999993977,
-        0.0023490670000114733,
-        0.0021225849999950697,
-        0.002323278999995182,
-        0.0021921430000020337,
-        0.0021795330000031754,
-        0.00214823700002853,
-        0.0021253139999544146,
-        0.002084007999997084,
-        0.0021456110000031003
+        0.0023794530000031955,
+        0.0023679749999701016,
+        0.002476890000025378,
+        0.0025531339999815827,
+        0.0023045599998567923,
+        0.0024659959999553394,
+        0.0024182610000025306,
+        0.0023835009999402246,
+        0.0023893470001894457,
+        0.00244092200000523
       ],
       "overlapped_samples_seconds": [
-        0.00231513599999289,
-        0.002161671000010301,
-        0.002013529999999264,
-        0.0022610350000036306,
-        0.002157137999972747,
-        0.0023043919999850004,
-        0.0024010810000163474,
-        0.0021338470000387133,
-        0.002222225000025446,
-        0.0021278260000485716
+        0.0025348960000428633,
+        0.0023849970000355825,
+        0.0024000079999950685,
+        0.0024495699999533826,
+        0.002357143999915934,
+        0.002344327999935558,
+        0.002253632000019934,
+        0.002463430999796401,
+        0.002373241999976017,
+        0.0024834760001795075
       ],
       "sequential_real_tool": {
-        "mean_seconds": 0.002203842699998404,
-        "median_seconds": 0.0021638850000158527,
-        "p95_seconds": 0.002368649999993977,
-        "min_seconds": 0.002084007999997084,
-        "max_seconds": 0.002368649999993977
+        "mean_seconds": 0.002418003899992982,
+        "median_seconds": 0.002403804000095988,
+        "p95_seconds": 0.0025531339999815827,
+        "min_seconds": 0.0023045599998567923,
+        "max_seconds": 0.0025531339999815827
       },
       "overlapped_real_tool_and_cache_lookup": {
-        "mean_seconds": 0.002209788100009291,
-        "median_seconds": 0.0021919480000178737,
-        "p95_seconds": 0.0024010810000163474,
-        "min_seconds": 0.002013529999999264,
-        "max_seconds": 0.0024010810000163474
+        "mean_seconds": 0.0024044723999850246,
+        "median_seconds": 0.0023925025000153255,
+        "p95_seconds": 0.0025348960000428633,
+        "min_seconds": 0.002253632000019934,
+        "max_seconds": 0.0025348960000428633
       }
     },
     {
@@ -81,46 +87,52 @@
       "prediction_source": "cached output from one prior real command execution",
       "prediction_matches": 10,
       "prediction_accuracy": 1.0,
+      "canonical_exact_matches": 10,
+      "canonical_exact_match_rate": 1.0,
+      "canonicalization_policy": "duration-only on successful recognized pytest summary; otherwise identity",
+      "outcome_only_matches": 10,
+      "outcome_only_match_rate": 1.0,
+      "outcome_only_policy": "byte-exact string equality",
       "output_sha256_values": [
-        "cc033e69cebf606c1c69d7e272440c5e3cace8c73ad4e921a17983c4384df534"
+        "ded7fc864ca58468bff91b494fe13bcf4b731f875c50acefb43ea6d32a294b07"
       ],
       "sequential_samples_seconds": [
-        0.0016458840000268538,
-        0.001683025000033922,
-        0.002099263999980394,
-        0.0018417709999880572,
-        0.0021060430000261476,
-        0.0016349370000057206,
-        0.0018835080000485505,
-        0.0019727029999785373,
-        0.0020254770000178723,
-        0.0017458190000070317
+        0.002013568999927884,
+        0.0018001530002038635,
+        0.0017377079998368572,
+        0.0019858900000144786,
+        0.0018281579998529196,
+        0.0023328540000875364,
+        0.002227852999794777,
+        0.0018423579999762296,
+        0.0019084850000581355,
+        0.0018310899999960384
       ],
       "overlapped_samples_seconds": [
-        0.0017643479999946976,
-        0.0018271420000246508,
-        0.0017917579999675581,
-        0.0017643620000171722,
-        0.0015338430000042536,
-        0.0019089910000502641,
-        0.002075015999992047,
-        0.0019055519999824355,
-        0.0017668200000002798,
-        0.0019512040000222441
+        0.0019179640000857034,
+        0.0018347499999435968,
+        0.0018223560000478756,
+        0.001851059000046007,
+        0.0019018509999568778,
+        0.002272592000053919,
+        0.002203648000204339,
+        0.0019220270000914752,
+        0.0018578009999146161,
+        0.001813280000078521
       ],
       "sequential_real_tool": {
-        "mean_seconds": 0.0018638431000113087,
-        "median_seconds": 0.0018626395000183038,
-        "p95_seconds": 0.0021060430000261476,
-        "min_seconds": 0.0016349370000057206,
-        "max_seconds": 0.0021060430000261476
+        "mean_seconds": 0.001950811799974872,
+        "median_seconds": 0.0018754215000171826,
+        "p95_seconds": 0.0023328540000875364,
+        "min_seconds": 0.0017377079998368572,
+        "max_seconds": 0.0023328540000875364
       },
       "overlapped_real_tool_and_cache_lookup": {
-        "mean_seconds": 0.0018289036000055602,
-        "median_seconds": 0.0018094499999961045,
-        "p95_seconds": 0.002075015999992047,
-        "min_seconds": 0.0015338430000042536,
-        "max_seconds": 0.002075015999992047
+        "mean_seconds": 0.001939732800042293,
+        "median_seconds": 0.001879825999935747,
+        "p95_seconds": 0.002272592000053919,
+        "min_seconds": 0.001813280000078521,
+        "max_seconds": 0.002272592000053919
       }
     },
     {
@@ -137,46 +149,117 @@
       "prediction_source": "cached output from one prior real command execution",
       "prediction_matches": 10,
       "prediction_accuracy": 1.0,
+      "canonical_exact_matches": 10,
+      "canonical_exact_match_rate": 1.0,
+      "canonicalization_policy": "duration-only on successful recognized pytest summary; otherwise identity",
+      "outcome_only_matches": 10,
+      "outcome_only_match_rate": 1.0,
+      "outcome_only_policy": "byte-exact string equality",
       "output_sha256_values": [
-        "707aee65cb16c9990e2e7715871b59f2351007d535f966ffde436b1f6a9a92b1"
+        "0aad09e2c5344c66cdeec6b0ccc98a0f39aa40b908b95ae4235ad892adb952fa"
       ],
       "sequential_samples_seconds": [
-        0.0018204590000436838,
-        0.0017836160000115342,
-        0.0018504789999838067,
-        0.0014169019999599186,
-        0.0016191369999773997,
-        0.00180309400002443,
-        0.0015522420000024795,
-        0.0014535770000065895,
-        0.0016425720000370347,
-        0.0013832219999585504
+        0.0014584699999886652,
+        0.001598488000126963,
+        0.001678334999951403,
+        0.0015556799999103532,
+        0.0019760339998811105,
+        0.002057035999996515,
+        0.0023463739998987876,
+        0.002327369000113322,
+        0.0018037549998553004,
+        0.0023118540000268695
       ],
       "overlapped_samples_seconds": [
-        0.0018218770000544282,
-        0.0017486790000020846,
-        0.00164904299998625,
-        0.0017684470000176589,
-        0.0017843489999904705,
-        0.0017640270000356395,
-        0.0014593379999610079,
-        0.0017389710000088598,
-        0.0015117909999844414,
-        0.0016706509999835362
+        0.0015142029999424267,
+        0.001532582999971055,
+        0.0014278769999691576,
+        0.0022205370000847324,
+        0.0019665380000333244,
+        0.0019791930001247238,
+        0.002033029000131137,
+        0.001956987000085064,
+        0.001968674000181636,
+        0.0020990420000543963
       ],
       "sequential_real_tool": {
-        "mean_seconds": 0.0016325300000005426,
-        "median_seconds": 0.0016308545000072172,
-        "p95_seconds": 0.0018504789999838067,
-        "min_seconds": 0.0013832219999585504,
-        "max_seconds": 0.0018504789999838067
+        "mean_seconds": 0.0019113394999749288,
+        "median_seconds": 0.0018898944998682055,
+        "p95_seconds": 0.0023463739998987876,
+        "min_seconds": 0.0014584699999886652,
+        "max_seconds": 0.0023463739998987876
       },
       "overlapped_real_tool_and_cache_lookup": {
-        "mean_seconds": 0.0016917173000024377,
-        "median_seconds": 0.0017438250000054722,
-        "p95_seconds": 0.0018218770000544282,
-        "min_seconds": 0.0014593379999610079,
-        "max_seconds": 0.0018218770000544282
+        "mean_seconds": 0.0018698663000577653,
+        "median_seconds": 0.00196760600010748,
+        "p95_seconds": 0.0022205370000847324,
+        "min_seconds": 0.0014278769999691576,
+        "max_seconds": 0.0022205370000847324
+      }
+    },
+    {
+      "tool": "pytest_suite",
+      "argv": [
+        "/home/user/spec-agent/.venv/bin/python",
+        "-B",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider"
+      ],
+      "runs_per_mode": 10,
+      "prediction_source": "cached output from one prior real command execution",
+      "prediction_matches": 6,
+      "prediction_accuracy": 0.6,
+      "canonical_exact_matches": 10,
+      "canonical_exact_match_rate": 1.0,
+      "canonicalization_policy": "duration-only on successful recognized pytest summary; otherwise identity",
+      "outcome_only_matches": 10,
+      "outcome_only_match_rate": 1.0,
+      "outcome_only_policy": "equal pytest outcome counts with exit_code=0; diagnostic only",
+      "output_sha256_values": [
+        "3a948b63fe38795c4278c6723676ac445b0b2d0ef887d7ef96b65ef9b2335fd5",
+        "5ae26481b60455844af76aa721dc087dfca52c32ff85b258affac4d626a18b94",
+        "a1a58f356c4d93cc2506ee4eb91632db0586dcb7fba46925e540798f5cea6632"
+      ],
+      "sequential_samples_seconds": [
+        0.2681779720001032,
+        0.271242132999987,
+        0.20691087000000152,
+        0.2384636250001222,
+        0.24857371999996758,
+        0.24512843100001191,
+        0.2573323070000697,
+        0.24486436699999103,
+        0.27126623799995286,
+        0.24361427000008007
+      ],
+      "overlapped_samples_seconds": [
+        0.27730922900013866,
+        0.2394366670000636,
+        0.2188873360000798,
+        0.2092687060001026,
+        0.24873074499987524,
+        0.23936298000012357,
+        0.2521400779999112,
+        0.2603226559999712,
+        0.26064176599993516,
+        0.24661415200012016
+      ],
+      "sequential_real_tool": {
+        "mean_seconds": 0.2495573933000287,
+        "median_seconds": 0.24685107549998975,
+        "p95_seconds": 0.27126623799995286,
+        "min_seconds": 0.20691087000000152,
+        "max_seconds": 0.27126623799995286
+      },
+      "overlapped_real_tool_and_cache_lookup": {
+        "mean_seconds": 0.2452714315000321,
+        "median_seconds": 0.2476724484999977,
+        "p95_seconds": 0.27730922900013866,
+        "min_seconds": 0.2092687060001026,
+        "max_seconds": 0.27730922900013866
       }
     }
   ]

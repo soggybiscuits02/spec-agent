@@ -1,6 +1,14 @@
-"""Runtime, verification, and speculative state management."""
+"""Runtime, adaptive routing, verification, and state management."""
 
 from .engine import SpeculativeAgentEngine, ToolCall
-from .verifier import VerificationGate
+from .gate import AdaptiveSpeculationGate, GateDecision
+from .verifier import AbstractToolState, VerificationGate
 
-__all__ = ["SpeculativeAgentEngine", "ToolCall", "VerificationGate"]
+__all__ = [
+    "AbstractToolState",
+    "AdaptiveSpeculationGate",
+    "GateDecision",
+    "SpeculativeAgentEngine",
+    "ToolCall",
+    "VerificationGate",
+]

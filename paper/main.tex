@@ -1,0 +1,101 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{definition}{Definition}
+
+\title{Speculative Tool Execution with Abstract-State Verification and Cost-Aware Routing}
+\author{}
+\date{Working draft --- not peer reviewed}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Tool-using language-model agents alternate between model inference and external operations. Speculative Tool Execution (STE) is a runtime design that predicts a tool observation and overlaps target-model continuation with the real tool call. A verifier decides whether to retain the candidate continuation or recompute from the actual result. We describe two runtime mechanisms: Abstract State Verification (ASV), which canonicalizes observations before either continuation so equivalent extracted states produce identical target inputs, and an adaptive gate that uses per-tool latency and acceptance telemetry to bypass speculation when its point-estimated expected cost is not favorable. The current repository implements a Python prototype, history rollback, an OpenAI-compatible adapter, and real subprocess benchmarks. Its checked-in evaluation is a small tool-only replay-cache trace; it contains no live-model or SWE-bench result and does not implement provider KV-cache rollback. The formal results are conditional on the abstraction, model, and cost-estimation assumptions stated here.
+\end{abstract}
+
+\section{Introduction}
+
+Tool-using agents may spend time waiting for subprocesses, APIs, test suites, or database operations. If a target continuation can be computed from a predicted observation before the real tool returns, some wait on the agent's critical path may be hidden. The optimization can also lose: prediction and verification have costs, wrong predictions require corrective reasoning, and fast tools may finish before speculation is useful.
+
+STE studies this model/tool boundary. It does not assume that a GPU is otherwise idle; model-serving systems can schedule other requests. Nor does overlapping one tool call establish a task-level speedup. The relevant quantity is end-to-end agent latency under a real serving and tool workload.
+
+This draft contributes a clear implementation hypothesis rather than a validated systems-paper result: (i) normalize dynamic tool output into a task-defined abstract state before target continuation, and (ii) route to speculation only when measured estimates clear a break-even boundary. The repository currently validates these mechanisms with unit tests and a replay-cache microbenchmark; a live-model evaluation remains future work.
+
+\section{System Model}
+
+Let $h$ be the committed history, $c$ a target-selected tool call, and $o=E(c,s)$ the real tool output for environment state $s$. A world model predicts $\hat{o}=W(c,h)$. The target continuation is sampled from $\pi_\theta(\cdot\mid h,c,o)$. A sequential step has latency
+\[
+T_{\mathrm{seq}}=T_c+T_e+T_r,
+\]
+where $T_c$ is tool-call generation, $T_e$ is real tool latency, and $T_r$ is continuation latency. With prediction latency $T_s$ and speculative continuation latency $T_{\hat r}$, let
+\[
+A=\max(T_e,T_s+T_{\hat r}).
+\]
+A hit costs $T_c+A+T_v+T_{\mathrm{oh}}$, where $T_v$ and $T_{\mathrm{oh}}$ are verification and orchestration overhead. A miss adds corrective work $T_{\mathrm{rb}}$.
+
+\section{Abstract State Verification}
+
+\begin{definition}[Abstract tool state]
+An application-defined extractor maps raw outputs to
+\[
+\alpha(o)=\langle e,\sigma,z\rangle,
+\]
+where $e$ is an exit status, $\sigma$ a schema/version signature, and $z$ a JSON-compatible payload. For the pytest example, the boundary projection is
+\[
+\mathcal{C}(o)=\begin{cases}
+\operatorname{removeSummaryDuration}(o) & \text{if exit}(o)=0\text{ and a passing summary is recognized},\\
+o & \text{otherwise},
+\end{cases}
+\qquad
+\alpha^*(o)=\langle \text{exit}(o),\text{schema}(o),\mathcal{C}(o)\rangle.
+\]
+The duration transform touches only the recognized final summary line; failures and unrecognized output are unchanged. Define $o_1\sim_\alpha o_2$ iff $\alpha(o_1)=\alpha(o_2)$ under type-aware structural equality.
+\end{definition}
+
+In ASV mode, the runtime serializes $\alpha(\hat{o})$ and feeds that canonical representation to the speculative target continuation. The sequential and corrective paths serialize $\alpha(o)$ in the same way. This canonicalization is essential: a Boolean comparator that accepts two different raw strings, while still feeding the raw strings to the target, does not establish policy-input invariance.
+
+\begin{proposition}[Policy-input equivalence under ASV]
+Assume a deterministic extractor and canonical serializer, equal prior history and tool call, equal model/configuration, and $\hat{o}\sim_\alpha o$. If the target policy depends only on its serialized prompt and configuration, then speculative and real-output continuations have identical prompts and identical next-token probability distributions. A deterministic decoder produces the same continuation.
+\end{proposition}
+\begin{proof}
+By $\hat{o}\sim_\alpha o$, the extracted state values are equal. Deterministic serialization therefore produces the same observation string on both branches. Appending that string to the equal history and tool-call record yields identical prompts. A prompt-conditioned policy with the same configuration assigns the same next-token distribution; autoregressive induction gives the same continuation distribution. Under deterministic decoding the output is identical.
+\end{proof}
+
+This proposition concerns equivalence to a sequential baseline using the same canonicalization; it is not equivalence to an unnormalized legacy agent or a task-quality theorem. It does not show that $\alpha$ retains every fact needed by an agent, that a predicted state is true, or that a task reward is preserved. A lossy abstraction can make prompts equal while erasing important evidence. The repository's pytest projection is asymmetric: on a recognized successful summary it removes only the trailing duration and retains the remaining output; on nonzero exit or an unrecognized/failed summary it is the identity and preserves the complete raw output. This still assumes that the removed duration is irrelevant to the downstream decision.
+
+\section{Adaptive Cost Gate}
+
+For fixed point estimates, define $p$ as the observed acceptance rate and $T_{\mathrm{rb}}$ as extra correction work on a miss. Then
+\[
+\mathbb{E}[T_{\mathrm{STE}}]=T_c+A+T_v+T_{\mathrm{oh}}+(1-p)T_{\mathrm{rb}}.
+\]
+Consequently, the gate's break-even condition is
+\[
+T_e+T_r-A>T_v+T_{\mathrm{oh}}+(1-p)T_{\mathrm{rb}}.
+\]
+The implementation estimates tool, predictor, continuation, and miss-recovery latencies per tool and routes to a sequential fast path when its estimated saving is non-positive or acceptance confidence is below its configured floor. These are point estimates, not confidence bounds. Correlations among latency, output, and prediction success require a joint expectation for rigorous deployment analysis.
+
+\section{Prototype and Benchmark Protocol}
+
+The Python runtime executes one real tool call, one speculative predictor call, and a candidate continuation concurrently. A miss discards the candidate history and recomputes with the actual observation. The transaction manager snapshots Python message history only. Prefix caching may be available in some serving engines, but provider counters do not establish pinned KV blocks, branch rollback, or an $O(|o|)$ restore cost.
+
+The checked-in report\footnote{\url{../benchmarks/results/real_tool_benchmark_2026-12-13.md}} measures real subprocesses in one environment, including a pytest suite. A warm cache is used as a predictor baseline. In the captured trace, pytest had a 246.851 ms sequential median and a 247.672 ms tool-plus-cache median; raw output matched 6/10 runs and duration-only canonical output matched 10/10. The coarser outcome-count comparator also matched 10/10 but is not used by the runtime verifier. The overlap measurement excludes target-model calls and has no confidence interval. It must not be interpreted as an end-to-end STE speedup or a learned-model accuracy result.
+
+A separate opt-in runner compares sequential, always-speculative, and adaptive modes against configured OpenAI-compatible target and world models. It has not been run as part of this report because it requires a live endpoint. A proper evaluation should report raw traces, model and serving versions, hit/miss costs, tail latency, task quality, and inference spend on a representative agent benchmark.
+
+\section{Limitations and Research Plan}
+
+The current prototype uses Python orchestration, not a Rust scheduler or custom CUDA integration. It does not implement hardware KV-cache snapshot/rollback, distributed cache pinning, or semantic-state sufficiency proofs. The replay-cache experiment is deliberately small and tool-only. Future work should test canonical-state design against task quality, evaluate adaptive routing under load, measure provider prefix-cache behavior with controlled counters, and run representative live-agent tasks before making general performance claims.
+
+\section{Related Work and Citation Status}
+
+A submission-ready related-work section requires a verified literature review and citations. This working draft intentionally does not assert priority, venue acceptance, or a specific relationship to named systems without that review.
+
+\end{document}

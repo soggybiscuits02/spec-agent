@@ -206,3 +206,217 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
         assert await world(ToolCall("git_head", {}), []) == "abc"
 
     asyncio.run(run())
+
+
+def test_cost_aware_gate_bypasses_fast_and_enables_heavy_tool():
+    from spec_agent.core.gate import AdaptiveSpeculationGate
+
+    gate = AdaptiveSpeculationGate(
+        expected_tool_latencies_ms={"pytest_suite": 800.0},
+        prediction_latency_ms=20.0,
+        continuation_latency_ms=400.0,
+        rollback_latency_ms=400.0,
+    )
+    assert not gate.evaluate("git_status").should_speculate
+    gate.record_tool_latency("git_status", 2000.0)
+    assert gate.evaluate("git_status").should_speculate
+    heavy = gate.evaluate("pytest_suite")
+    assert heavy.should_speculate
+    assert heavy.expected_saving_ms > 0
+
+    gate.record_telemetry("pytest_suite", tool_latency_ms=810, verified=False)
+    # After a miss, observed confidence is below the configured floor.
+    assert not gate.evaluate("pytest_suite").should_speculate
+
+
+def test_adaptive_engine_runs_fast_tool_sequentially_and_records_latency():
+    from spec_agent.core.gate import AdaptiveSpeculationGate
+
+    async def run():
+        calls = []
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                return {"content": "done"}
+            return {"tool": "git_status", "args": {}}
+        async def world(call, history):
+            raise AssertionError("cold fast path must not call the predictor")
+        async def tool(call):
+            calls.append(call.name)
+            return "working tree clean"
+        gate = AdaptiveSpeculationGate()
+        engine = SpeculativeAgentEngine(target, world, adaptive_gate=gate)
+        history, elapsed, verified, decision = await engine.execute_step_adaptive([], tool)
+        assert not decision.should_speculate
+        assert verified is None
+        assert elapsed > 0
+        assert calls == ["git_status"]
+        assert gate.profile("git_status").latencies_ms
+        assert history[-1]["content"] == "done"
+    asyncio.run(run())
+
+
+def test_adaptive_engine_speculates_for_heavy_tool_and_updates_hit_rate():
+    from spec_agent.core.gate import AdaptiveSpeculationGate
+
+    async def run():
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                return {"content": "done"}
+            return {"tool": "pytest_suite", "args": {}}
+        async def world(call, history):
+            return "passed"
+        async def tool(call):
+            return "passed"
+        gate = AdaptiveSpeculationGate(expected_tool_latencies_ms={"pytest_suite": 800})
+        engine = SpeculativeAgentEngine(target, world, adaptive_gate=gate)
+        _history, _elapsed, verified, decision = await engine.execute_step_adaptive([], tool)
+        assert decision.should_speculate
+        assert verified is True
+        assert gate.profile("pytest_suite").hit_rate == 1.0
+    asyncio.run(run())
+
+
+def test_provider_cache_usage_counter_is_optional_telemetry():
+    from types import SimpleNamespace
+    from spec_agent.models.local_vllm import _usage_snapshot
+
+    response = SimpleNamespace(usage=SimpleNamespace(
+        prompt_tokens=100,
+        completion_tokens=8,
+        total_tokens=108,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=64),
+    ))
+    assert _usage_snapshot(response, "local-target") == {
+        "model": "local-target",
+        "prompt_tokens": 100,
+        "completion_tokens": 8,
+        "total_tokens": 108,
+        "cached_prompt_tokens": 64,
+    }
+    assert _usage_snapshot(SimpleNamespace(), "no-usage-provider") is None
+
+
+def test_adaptive_gate_uses_expected_cost_break_even_equation():
+    from pytest import approx
+    from spec_agent.core.gate import AdaptiveSpeculationGate
+
+    fast = AdaptiveSpeculationGate(
+        expected_tool_latencies_ms={"quick": 4.0},
+        prediction_latency_ms=15.0,
+        continuation_latency_ms=450.0,
+        rollback_latency_ms=450.0,
+        scheduling_overhead_ms=1.0,
+        verification_overhead_ms=1.0,
+        known_fast_tools=set(),
+    ).evaluate("quick")
+    assert fast.expected_saving_ms == approx(-238.0)
+    assert not fast.should_speculate
+
+    heavy = AdaptiveSpeculationGate(
+        expected_tool_latencies_ms={"tests": 800.0},
+        prediction_latency_ms=20.0,
+        continuation_latency_ms=400.0,
+        rollback_latency_ms=400.0,
+        scheduling_overhead_ms=1.0,
+        verification_overhead_ms=1.0,
+        known_fast_tools=set(),
+    ).evaluate("tests")
+    assert heavy.expected_saving_ms == approx(198.0)
+    assert heavy.should_speculate
+
+
+def test_abstract_state_verification_canonicalizes_target_context():
+    import runpy
+    from pathlib import Path
+    from spec_agent.core.engine import SpeculativeAgentEngine
+
+    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_agent_benchmark.py"
+    abstract_state = runpy.run_path(str(benchmark_path))["benchmark_abstract_state"]
+    predicted = "exit_code: 0\nstdout:\n23 passed in 0.02s\nstderr:\n"
+    actual = "exit_code: 0\nstdout:\n23 passed in 0.04s\nstderr:\n"
+    different = "exit_code: 0\nstdout:\n22 passed in 0.04s\nstderr:\n"
+    assert VerificationGate.verify(predicted, actual, "abstract", abstract_state_extractor=abstract_state)
+    assert not VerificationGate.verify(predicted, different, "abstract", abstract_state_extractor=abstract_state)
+    failed = "exit_code: 1\nstdout:\n23 passed, 1 failed in 0.04s\nstderr:\n"
+    assert not VerificationGate.verify(predicted, failed, "abstract", abstract_state_extractor=abstract_state)
+
+    async def run():
+        target_observations = []
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                observed = history[-1]["content"]
+                target_observations.append(observed)
+                return {"content": f"continue:{observed}"}
+            return {"tool": "pytest_suite", "args": {}}
+        async def world(call, history):
+            return predicted
+        async def tool(call):
+            return actual
+
+        engine = SpeculativeAgentEngine(
+            target, world, verification_mode="abstract", abstract_state_extractor=abstract_state
+        )
+        initial = [{"role": "user", "content": "run tests"}]
+        speculative_history, _, accepted = await engine.execute_step_speculative(initial, tool)
+        sequential_history, _ = await engine.execute_step_sequential(initial, tool)
+        assert accepted
+        assert target_observations[0] == target_observations[1]
+        assert speculative_history == sequential_history
+    asyncio.run(run())
+
+
+def test_pytest_canonicalization_only_removes_passing_summary_duration():
+    from spec_agent.tools import canonicalize_pytest_output
+
+    one = "exit_code: 0\nstdout:\nwarning: retained\n23 passed in 0.24s\nstderr:\n"
+    two = "exit_code: 0\nstdout:\nwarning: retained\n23 passed in 0.25s\nstderr:\n"
+    expected = "exit_code: 0\nstdout:\nwarning: retained\n23 passed\nstderr:\n"
+    assert canonicalize_pytest_output(one) == expected
+    assert canonicalize_pytest_output(two) == expected
+    assert canonicalize_pytest_output(canonicalize_pytest_output(one)) == expected
+
+    failed = "exit_code: 1\nstdout:\nFAILED test_x.py::test_y\ntraceback line\n1 failed in 0.24s\nstderr:\n"
+    assert canonicalize_pytest_output(failed) == failed
+
+    no_summary = "exit_code: 0\nstdout:\ncustom command output in 0.24s\nstderr:\n"
+    assert canonicalize_pytest_output(no_summary) == no_summary
+
+
+def test_asv_mismatch_preserves_full_pytest_failure_output_for_recovery():
+    import json
+    import runpy
+    from pathlib import Path
+
+    from spec_agent.core.engine import SpeculativeAgentEngine
+
+    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_agent_benchmark.py"
+    abstract_state = runpy.run_path(str(benchmark_path))["benchmark_abstract_state"]
+    predicted = "exit_code: 0\nstdout:\n24 passed in 0.02s\nstderr:\n"
+    failure = (
+        "exit_code: 1\nstdout:\nFAILED tests/test_auth.py::test_token\n"
+        "Traceback (most recent call last):\n  AssertionError: token rejected\n"
+        "1 failed in 0.03s\nstderr:\n"
+    )
+
+    async def run():
+        seen = []
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                seen.append(history[-1]["content"])
+                return {"content": "diagnostic received"}
+            return {"tool": "pytest_suite", "args": {}}
+        async def world(call, history):
+            return predicted
+        async def tool(call):
+            return failure
+
+        engine = SpeculativeAgentEngine(
+            target, world, verification_mode="abstract", abstract_state_extractor=abstract_state
+        )
+        result, _, verified = await engine.execute_step_speculative([], tool)
+        assert not verified
+        state = json.loads(seen[-1])
+        assert state["exit_code"] == 1
+        assert state["semantic_payload"]["raw_output"] == failure
+        assert result[-2]["content"] == seen[-1]
+    asyncio.run(run())

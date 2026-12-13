@@ -12,6 +12,29 @@ from typing import Any, Mapping
 from spec_agent.core.engine import History, ToolCall
 
 
+def _usage_snapshot(response: Any, model: str) -> dict[str, Any] | None:
+    """Extract optional provider token/cache counters without assuming support."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+
+    def value(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+    result: dict[str, Any] = {"model": model}
+    for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        count = value(usage, field)
+        if count is not None:
+            result[field] = count
+    details = value(usage, "prompt_tokens_details")
+    cached = value(details, "cached_tokens") if details is not None else None
+    if cached is None:
+        cached = value(usage, "cached_tokens")
+    if cached is not None:
+        result["cached_prompt_tokens"] = cached
+    return result
+
+
 class OpenAICompatibleTarget:
     """Translate the runtime's compact transcript into chat completions.
 
@@ -23,6 +46,7 @@ class OpenAICompatibleTarget:
         self.client = client
         self.model = model
         self.temperature = temperature
+        self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, history: History) -> Mapping[str, Any]:
         messages = self._messages(history)
@@ -47,6 +71,9 @@ class OpenAICompatibleTarget:
             tool_choice="none" if history and history[-1].get("role") == "tool" else "required",
             temperature=self.temperature,
         )
+        usage = _usage_snapshot(response, self.model)
+        if usage is not None:
+            self.usage_records.append(usage)
         message = response.choices[0].message
         calls = getattr(message, "tool_calls", None)
         if calls:
@@ -117,6 +144,7 @@ class OpenAICompatibleWorldModel:
         self.client = client
         self.model = model
         self.temperature = temperature
+        self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, tool_call: ToolCall, history: History) -> str:
         request = {
@@ -140,6 +168,9 @@ class OpenAICompatibleWorldModel:
             ],
             temperature=self.temperature,
         )
+        usage = _usage_snapshot(response, self.model)
+        if usage is not None:
+            self.usage_records.append(usage)
         content = response.choices[0].message.content
         if not isinstance(content, str):
             raise ValueError("world model returned no text prediction")
