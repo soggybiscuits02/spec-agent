@@ -77,6 +77,14 @@ Then `Pr(P ≥ L) ≥ 1−δ` under that posterior, and `L∈[0,1]`.
 
 Suppose the exact-mode verifier accepts, or ASV extracts equal states; the target is deterministic and stateless with respect to hidden state; and both candidate and sequential calls receive the same complete history and model configuration. Under exact mode, Lemma 5 gives identical tool strings. Under ASV, Lemma 7 gives identical canonical observations. The target therefore receives identical prompts and defines the same next-token distribution; a deterministic decoder returns the same continuation. This is input/distribution invariance, not proof that the abstraction preserved all task-relevant information or task reward.
 
+## Lemma 10 — Episode reservations bound adapter-enforced speculative completion work
+
+**Claim.** Suppose every speculative continuation request is sent through an adapter that enforces a positive completion-token cap `M`, and the engine successfully reserves `b` branches before launching them. The controller increments its token reservation by `bM` and never refunds it. Across an episode with configured token budget `T`, the total number of completion tokens requested by reserved speculative continuation branches is therefore at most `T` (and the number of reserved candidate branches is at most the configured branch budget, when present).
+
+**Proof.** Before admission, `admissible_branch_count` limits the branch count to `floor((T−R)/M)`, where `R` is the current reservation. `reserve` atomically rechecks admission, then adds exactly `bM` and rejects any total greater than `T`. Reservations are monotone and are cleared only by the explicit operator `reset`, which starts a new episode. Thus the sum of all successfully reserved `bM` values is at most `T`. If the adapter obeys its per-request output cap, each generated branch consumes no more than its reserved `M`, so cumulative requested branch-completion work is at most `T`. This is conservative because it reserves all candidate branches even if one is verified and accepted. ∎
+
+The bound is about target-adapter completion-token limits and requests launched by this runtime. It does **not** establish remote provider billing, prompt-token, tool-call-token, or post-cancellation GPU-work bounds. The miss wall-clock metric is an observed operational threshold (step elapsed time less measured real-tool latency, floored at zero); crossing it latches future adaptive routing to sequential mode but cannot cap an already-running step. Branch-budget reservations similarly bound admitted candidates conservatively, not remote work after cancellation.
+
 ## Non-claims
 
 - Prefix, JSON, and callback-based semantic verification do not establish byte-identical target contexts. ASV does so by canonicalization when extracted states compare equal, but does not establish that the abstraction is sufficient for task quality.

@@ -67,6 +67,7 @@ class OpenAICompatibleTarget:
         max_stream_tool_argument_chars: int = 128_000,
         max_stream_content_chars: int = 4_000_000,
         max_stream_chunks: int = 100_000,
+        max_completion_tokens: int | None = None,
         backend_lifecycle_hook: BackendLifecycleHook | None = None,
         request_id_extractor: Callable[[Any], str | None] | None = None,
     ) -> None:
@@ -75,11 +76,16 @@ class OpenAICompatibleTarget:
         self.temperature = temperature
         if min(max_stream_tool_argument_chars, max_stream_content_chars, max_stream_chunks) < 1:
             raise ValueError("stream size and chunk limits must be positive")
+        if max_completion_tokens is not None and (
+            type(max_completion_tokens) is not int or max_completion_tokens < 1
+        ):
+            raise ValueError("max_completion_tokens must be a positive integer")
         self.streaming = streaming
         self.include_stream_usage = include_stream_usage
         self.max_stream_tool_argument_chars = max_stream_tool_argument_chars
         self.max_stream_content_chars = max_stream_content_chars
         self.max_stream_chunks = max_stream_chunks
+        self.max_completion_tokens = max_completion_tokens
         self.backend_lifecycle_hook = backend_lifecycle_hook
         self.request_id_extractor = request_id_extractor or (lambda chunk: _field(chunk, "id"))
         self.usage_records: list[dict[str, Any]] = []
@@ -125,6 +131,8 @@ class OpenAICompatibleTarget:
             "tool_choice": "none" if phase == "continuation" else "required",
             "temperature": self.temperature,
         }
+        if self.max_completion_tokens is not None:
+            request["max_tokens"] = self.max_completion_tokens
         if self.streaming:
             return await self._stream_completion(
                 request,

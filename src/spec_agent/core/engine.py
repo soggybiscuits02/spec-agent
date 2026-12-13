@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeAlias
 
+from .budget import EpisodeBudgetController
 from .calibration import CalibrationAuditor
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .memory import HistoryTransaction, SpeculativeMemory
@@ -84,6 +85,7 @@ class SpeculativeAgentEngine:
         adaptive_contention_alpha: float = 0.1,
         adaptive_probability_failure_delta: float = 0.05,
         calibration_auditor: CalibrationAuditor | None = None,
+        episode_budget_controller: EpisodeBudgetController | None = None,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -124,6 +126,7 @@ class SpeculativeAgentEngine:
         self.adaptive_contention_alpha = adaptive_contention_alpha
         self.adaptive_probability_failure_delta = adaptive_probability_failure_delta
         self.calibration_auditor = calibration_auditor
+        self.episode_budget_controller = episode_budget_controller
         self.last_step_metrics: dict[str, Any] = {}
         self._predictor_observation_error: str | None = None
 
@@ -148,7 +151,7 @@ class SpeculativeAgentEngine:
 
     async def execute_step_speculative(
         self, history: History, tool_executor: ToolExecutor
-    ) -> tuple[History, float, bool]:
+    ) -> tuple[History, float, bool | None]:
         """Overlap prediction and target continuation with the real tool call.
 
         When the target supports incremental tool-call dispatch and the
@@ -161,6 +164,16 @@ class SpeculativeAgentEngine:
         started = time.perf_counter()
         transaction = self.memory.begin(history)
         snapshot = transaction.snapshot
+        budget = self.episode_budget_controller
+        budget_admitted = True
+        if budget is not None:
+            budget_admitted = (
+                not budget.locked_out
+                and budget.reserve(
+                    self.max_speculative_branches,
+                    max_tokens_per_branch=getattr(self.target_llm, "max_completion_tokens", None),
+                )
+            )
         early_call: ToolCall | None = None
         early_real_task: asyncio.Task[tuple[str, float]] | None = None
         early_prediction_task: asyncio.Task[tuple[list[_SpeculativeCandidate], float]] | None = None
@@ -211,11 +224,29 @@ class SpeculativeAgentEngine:
             early_continuation_starter = asyncio.create_task(continue_from_early_predictions())
 
         try:
-            if callable(early_target) and safe_names:
+            if callable(early_target) and safe_names and budget_admitted:
                 response = await early_target(deepcopy(snapshot), start_early, safe_names)
             else:
                 response = await self.target_llm(deepcopy(snapshot))
             call = self._tool_call(response)
+            if not budget_admitted:
+                await self._cancel_tasks([
+                    early_real_task, early_prediction_task, early_continuation_starter,
+                    *early_continuation_tasks.values(),
+                ])
+                self.memory.rollback(transaction)
+                updated, tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
+                elapsed = time.perf_counter() - started
+                self.last_step_metrics = {
+                    "tool_latency_ms": tool_latency_ms,
+                    "verified": None,
+                    "branch_count": 0,
+                    "early_dispatch_started": False,
+                    "early_dispatch_verified": False,
+                    "episode_budget": budget.metrics() if budget is not None else None,
+                    "elapsed_seconds": elapsed,
+                }
+                return updated, elapsed, None
             if early_call is not None and call == early_call:
                 outcome = await self._continue_speculative(
                     snapshot,
@@ -246,6 +277,15 @@ class SpeculativeAgentEngine:
                 self.memory.rollback(transaction)
             raise
         elapsed = time.perf_counter() - started
+        if budget is not None:
+            overshoot_ms = (
+                max(0.0, elapsed * 1000 - (outcome.tool_latency_ms or 0.0))
+                if not outcome.verified else 0.0
+            )
+            budget.record_outcome(
+                verified=outcome.verified,
+                wall_clock_overshoot_ms=overshoot_ms,
+            )
         self.last_step_metrics = {
             "tool_latency_ms": outcome.tool_latency_ms,
             "prediction_latency_ms": outcome.prediction_latency_ms,
@@ -256,6 +296,7 @@ class SpeculativeAgentEngine:
             "verified": outcome.verified,
             "early_dispatch_started": early_call is not None,
             "early_dispatch_verified": early_call is not None and call == early_call,
+            "episode_budget": budget.metrics() if budget is not None else None,
             "calibration": (
                 self.calibration_auditor.metrics(
                     call.name, context_key=self._calibration_context_key(call)
@@ -286,7 +327,40 @@ class SpeculativeAgentEngine:
 
         started = time.perf_counter()
         snapshot = deepcopy(history)
-        call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
+        budget = self.episode_budget_controller
+        early_real_task: asyncio.Task[tuple[str, float]] | None = None
+        early_call: ToolCall | None = None
+        early_dispatch_seen = False
+        early_disabled = False
+        safe_names = frozenset(getattr(tool_executor, "early_dispatch_safe_tools", ()) or ())
+        early_target = getattr(self.target_llm, "call_with_early_dispatch", None)
+
+        async def start_early(candidate: ToolCall) -> None:
+            nonlocal early_real_task, early_call, early_disabled, early_dispatch_seen
+            if early_disabled or candidate.name not in safe_names:
+                return
+            if early_call is None:
+                early_call = candidate
+                early_dispatch_seen = True
+                early_real_task = asyncio.create_task(self._timed_tool(candidate, tool_executor))
+            elif candidate != early_call:
+                early_disabled = True
+                await self._cancel_tasks([early_real_task])
+                early_call = None
+                early_real_task = None
+
+        try:
+            if callable(early_target) and safe_names and (budget is None or not budget.locked_out):
+                response = await early_target(deepcopy(snapshot), start_early, safe_names)
+            else:
+                response = await self.target_llm(deepcopy(snapshot))
+            call = self._tool_call(response)
+        except BaseException:
+            await self._cancel_tasks([early_real_task])
+            raise
+        if early_call is not None and call != early_call:
+            await self._cancel_tasks([early_real_task])
+            early_real_task = None
         decision = selected_gate.evaluate(call.name)
         calibration_context_key = self._calibration_context_key(call)
         calibration_abstained = bool(
@@ -304,6 +378,13 @@ class SpeculativeAgentEngine:
                 reason="calibration auditor triggered fail-closed abstention",
             )
         selected_width = 1 if decision.should_speculate else 0
+        if budget is not None and budget.locked_out:
+            decision = replace(
+                decision, should_speculate=False, branch_width=0,
+                expected_saving_ms=0.0,
+                reason=f"episode budget latched sequential lockout: {budget.lockout_reason}",
+            )
+            selected_width = 0
         precomputed_predictions: Sequence[OutcomePrediction] | None = None
         branch_selection_ms = 0.0
         branch_selection_error: str | None = None
@@ -314,7 +395,8 @@ class SpeculativeAgentEngine:
             and selected_gate.profile(call.name).total == 0
         )
         if (
-            not calibration_abstained
+            selected_width > 0
+            and not calibration_abstained
             and self.max_speculative_branches > 1
             and callable(posterior_provider)
             and not cold_known_fast
@@ -350,7 +432,29 @@ class SpeculativeAgentEngine:
                 )
                 selected_width = 0
 
+        if budget is not None and selected_width > 0:
+            per_branch_cap = getattr(self.target_llm, "max_completion_tokens", None)
+            admitted = budget.admissible_branch_count(
+                selected_width, max_tokens_per_branch=per_branch_cap
+            )
+            selected_width = min(selected_width, admitted)
+            if selected_width == 0 or not budget.reserve(
+                selected_width, max_tokens_per_branch=per_branch_cap
+            ):
+                selected_width = 0
+                decision = replace(
+                    decision, should_speculate=False, branch_width=0,
+                    expected_saving_ms=0.0,
+                    reason=f"episode budget denied speculation: {budget.lockout_reason or 'capacity exhausted'}",
+                )
+            elif selected_width != decision.branch_width:
+                decision = replace(
+                    decision, branch_width=selected_width,
+                    reason="branch width capped by episode budget",
+                )
+
         if selected_width == 0:
+            await self._cancel_tasks([early_real_task])
             updated, tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
             selected_gate.record_tool_latency(call.name, tool_latency_ms)
             elapsed = time.perf_counter() - started
@@ -369,6 +473,9 @@ class SpeculativeAgentEngine:
                     if self.calibration_auditor is not None else None
                 ),
                 "calibration_abstained": calibration_abstained,
+                "early_dispatch_started": early_dispatch_seen,
+                "early_dispatch_verified": early_call is not None and call == early_call,
+                "episode_budget": budget.metrics() if budget is not None else None,
                 "elapsed_seconds": elapsed,
             }
             return updated, elapsed, None, decision
@@ -381,6 +488,9 @@ class SpeculativeAgentEngine:
             transaction,
             max_branches=selected_width,
             precomputed_predictions=precomputed_predictions,
+            prestarted_real_task=(
+                early_real_task if early_call is not None and call == early_call else None
+            ),
             audit_lower_bound=(
                 decision.estimated_hit_rate
                 if decision.posterior_hit_std is not None else None
@@ -396,6 +506,15 @@ class SpeculativeAgentEngine:
             cancellation_latency_ms=outcome.cancellation_latency_ms,
         )
         elapsed = time.perf_counter() - started
+        if budget is not None:
+            overshoot_ms = (
+                max(0.0, elapsed * 1000 - (outcome.tool_latency_ms or 0.0))
+                if not outcome.verified else 0.0
+            )
+            budget.record_outcome(
+                verified=outcome.verified,
+                wall_clock_overshoot_ms=overshoot_ms,
+            )
         self.last_step_metrics = {
             "tool_latency_ms": outcome.tool_latency_ms,
             "prediction_latency_ms": outcome.prediction_latency_ms,
@@ -414,6 +533,9 @@ class SpeculativeAgentEngine:
                 if self.calibration_auditor is not None else None
             ),
             "calibration_abstained": calibration_abstained,
+            "early_dispatch_started": early_dispatch_seen,
+            "early_dispatch_verified": early_call is not None and call == early_call,
+            "episode_budget": budget.metrics() if budget is not None else None,
             "elapsed_seconds": elapsed,
         }
         return outcome.history, elapsed, outcome.verified, decision

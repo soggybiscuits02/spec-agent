@@ -54,7 +54,29 @@ pip install -e '.[benchmark]'   # matplotlib charts
 
 `WorkspaceSandbox(root)` creates a disposable copy, discards it on exit by default, and only synchronizes file changes when `sandbox.publish()` is called explicitly. `IsolatedToolRunner` provides the same behavior for registered subprocess builders; names in `publish_on_success` sync changes after an exit-code-zero command. This file sync is not a Git commit and is not globally atomic. The sandbox excludes `.git`, configured ephemeral paths, and unsafe symlinks; processes still run as the caller and are not isolated from the network, home directory, or other OS resources.
 
-For `execute_step_speculative`, an `OpenAICompatibleTarget` can dispatch early when streaming is enabled and the executor exposes `early_dispatch_safe_tools` (built-in `SubprocessTool` derives this from its read-only declarations; `IsolatedToolRunner` requires an explicit allowlist). It waits for a structurally closed, valid top-level argument object, starts read-only/sandbox-declared tool and prediction work during the first-turn stream tail, and verifies the fully parsed final call before committing. Pending tasks are cancelled if the final stream is invalid; cancellation cannot undo an already completed operation. This path is opt-in-by-capability and does not run for ordinary callables or the adaptive/sequential engine entry points.
+For `execute_step_speculative` and `execute_step_adaptive`, an `OpenAICompatibleTarget` can dispatch early when streaming is enabled and the executor exposes `early_dispatch_safe_tools` (`SubprocessTool` derives this from read-only declarations; `IsolatedToolRunner` requires an explicit allowlist and rejects early-safe tools configured to publish). It waits for a structurally closed, valid top-level argument object, starts eligible work while the first-turn stream tail arrives, and validates the fully parsed final call before using its result. Adaptive mode still routes through the configured `AdaptiveSpeculationGate`; if it chooses sequential execution, the preflight is cancelled and the ordinary tool call runs. `IsolatedToolRunner` uses a disposable workspace copy, so stream-tail rejection cannot publish its file changes to the source workspace. Pending tasks are cancelled on invalid or mismatched tails; cancellation cannot undo completed operations outside the workspace or guarantee provider work stopped.
+
+`EpisodeBudgetController` can be passed to `SpeculativeAgentEngine(episode_budget_controller=...)` to latch adaptive routing into sequential mode after configured miss, branch, token-reservation, or cumulative miss wall-clock thresholds. A token budget fails closed unless the target adapter declares `max_completion_tokens`; `OpenAICompatibleTarget` sends this cap on its completion requests. Reservations are conservative and are not refunded. They bound candidate completion work only when the adapter enforces the cap, not provider billing or post-cancel work. See [runtime invariants](docs/PROOFS.md#lemma-10--episode-reservations-bound-adapter-enforced-speculative-completion-work).
+
+### Local HTTP gateway
+
+`SpecAgentHTTPServer` provides authenticated `GET /v1/health`, `GET /v1/budget`, and `POST /v1/step` routes. It binds to `127.0.0.1` by default, requires a bearer token on every route, rejects oversized bodies before reading them, and returns `429` when the configured step semaphore is full. It is a small local gateway, not a production internet-facing server: it has no TLS, and errors are sanitized.
+
+```python
+from spec_agent.server import SpecAgentHTTPServer
+
+app = SpecAgentHTTPServer(
+    engine,
+    tool_executor,
+    bearer_token="read-this-from-a-secret-store",
+    host="127.0.0.1",
+    port=8765,
+)
+await app.start()
+# Keep the owning asyncio task alive; call await app.close() during shutdown.
+```
+
+Send `POST /v1/step` JSON such as `{"history": [{"role":"user","content":"..."}], "mode":"adaptive"}`. The `mode` may be `adaptive`, `speculative`, or `sequential`. Step responses include updated history, elapsed time, verification, gate decision (adaptive mode), engine telemetry, and budget metrics when configured. Do not bind to a non-loopback interface without a separately reviewed network security layer.
 
 `CalibrationAuditor` reports rolling multiclass Brier score, clipped surprise, and empirical selected-hit rate versus any supplied Cantelli bound. After a configurable minimum window it can make the adaptive router abstain for a tool/context when a Wilson lower bound on recent hits remains below the mean supplied lower bound. Optional `persistence_path` plus a `workspace_fingerprint` callback stores score records (not raw outcomes) in private atomic JSON and discards stale metrics when the digest changes. This is an operational guardrail using repeated sliding-window checks, not a proof of calibration or a statistically valid distribution-shift detector. `BayesianOutcomeModel` already offers separate opt-in atomic persistence for posterior counts keyed by context fingerprint.
 

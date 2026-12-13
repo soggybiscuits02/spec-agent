@@ -182,7 +182,7 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
     async def run():
         completions = FakeCompletions()
         client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-        target = OpenAICompatibleTarget(client, "target")
+        target = OpenAICompatibleTarget(client, "target", max_completion_tokens=17)
         completions.messages.append(SimpleNamespace(
             tool_calls=[SimpleNamespace(function=SimpleNamespace(
                 arguments='{"name":"git_head","arguments":{}}'
@@ -192,6 +192,7 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
         result = await target([{"role": "user", "content": "inspect"}])
         assert result == {"tool": "git_head", "args": {}}
         assert completions.requests[-1]["tool_choice"] == "required"
+        assert completions.requests[-1]["max_tokens"] == 17
 
         completions.messages.append(SimpleNamespace(tool_calls=None, content="done"))
         result = await target([
