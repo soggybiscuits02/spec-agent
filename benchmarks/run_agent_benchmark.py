@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from spec_agent import AbstractToolState
+from spec_agent.core.engine import MAX_SPECULATIVE_BRANCHES
 from spec_agent.core.engine import SpeculativeAgentEngine
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.models.local_vllm import OpenAICompatibleTarget, OpenAICompatibleWorldModel
@@ -110,6 +111,8 @@ async def run_mode(
     target: OpenAICompatibleTarget,
     world: OpenAICompatibleWorldModel,
     mode: str,
+    max_branches: int = 1,
+    include_raw_tool_output: bool = False,
 ) -> dict[str, Any]:
     executor = SubprocessTool(TOOL_BUILDERS, cwd=root, timeout_seconds=60)
     gate = AdaptiveSpeculationGate()
@@ -119,6 +122,7 @@ async def run_mode(
         verification_mode="abstract",
         abstract_state_extractor=benchmark_abstract_state,
         adaptive_gate=gate,
+        max_speculative_branches=max_branches,
     )
     history: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -153,14 +157,18 @@ async def run_mode(
             if record.get("role") == "assistant" and "tool_call" in record
         )
         result_record = next(record for record in reversed(history) if record.get("role") == "tool")
-        records.append({
+        step_record = {
             "step": index + 1,
             "tool": tool_record["tool_call"]["name"],
             "elapsed_seconds": elapsed,
             "verified": verified,
             "output_characters": len(result_record["content"]),
+            **engine.last_step_metrics,
             **decision_data,
-        })
+        }
+        if include_raw_tool_output:
+            step_record["tool_output"] = result_record["content"]
+        records.append(step_record)
 
     return {
         "steps": records,
@@ -183,18 +191,30 @@ async def main_async() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--steps", type=int, default=10)
-    parser.add_argument("--output", type=Path, default=Path("benchmarks/results/agent_benchmark.json"))
+    parser.add_argument("--branches", type=int, default=1, help="maximum concurrent predicted outcomes per speculative step")
+    parser.add_argument("--include-raw-tool-output", action="store_true", help="include potentially sensitive raw command output in the JSON report")
+    parser.add_argument("--disable-streaming", action="store_true", help="use non-streaming target requests")
+    parser.add_argument("--include-stream-usage", action="store_true", help="request final provider usage chunks when supported")
+    parser.add_argument("--output", type=Path, default=Path("benchmarks/results/pipeline_benchmark.json"))
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("--steps must be at least 1")
+    if not 1 <= args.branches <= MAX_SPECULATIVE_BRANCHES:
+        parser.error(f"--branches must be between 1 and {MAX_SPECULATIVE_BRANCHES}")
     client, target_name, world_name = make_client()
-    target = OpenAICompatibleTarget(client, target_name, temperature=0)
+    target = OpenAICompatibleTarget(
+        client,
+        target_name,
+        temperature=0,
+        streaming=not args.disable_streaming,
+        include_stream_usage=args.include_stream_usage,
+    )
     world = OpenAICompatibleWorldModel(client, world_name, temperature=0)
     root = args.root.resolve()
 
-    baseline = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="sequential")
-    ste = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="speculative")
-    adaptive = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="adaptive")
+    baseline = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="sequential", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
+    ste = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="speculative", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
+    adaptive = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="adaptive", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
     report = {
         "benchmark": "live-openai-compatible-repository-agent",
         "measured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -202,6 +222,10 @@ async def main_async() -> None:
         "target_model": target_name,
         "world_model": world_name,
         "steps_per_mode": args.steps,
+        "max_speculative_branches": args.branches,
+        "raw_tool_outputs_included": args.include_raw_tool_output,
+        "streaming_target": not args.disable_streaming,
+        "stream_usage_requested": args.include_stream_usage,
         "tool_commands": sorted(TOOL_BUILDERS),
         "artificial_delays": False,
         "verification_policy": "ASV canonical state: subprocess exit code/schema, pytest outcome counts; test duration excluded from target context",
@@ -215,6 +239,15 @@ async def main_async() -> None:
             "speculative_verified_predictions": sum(row["verified"] is True for row in ste["steps"]),
             "adaptive_verified_predictions": sum(row["verified"] is True for row in adaptive["steps"]),
             "adaptive_bypasses": sum(row["route"] == "sequential" for row in adaptive["steps"]),
+            "speculative_misses": sum(row["verified"] is False for row in ste["steps"]),
+            "speculative_branches_started": sum(row.get("branch_count", 0) for row in ste["steps"]),
+            "adaptive_branches_started": sum(row.get("branch_count", 0) for row in adaptive["steps"]),
+            "speculative_cancellation_ms": sum(
+                row.get("cancellation_latency_ms") or 0.0 for row in ste["steps"]
+            ),
+            "adaptive_cancellation_ms": sum(
+                row.get("cancellation_latency_ms") or 0.0 for row in adaptive["steps"]
+            ),
         },
         "cache_observation_note": (
             "Provider-reported cached prompt tokens are recorded when available; counters are telemetry, "
@@ -224,6 +257,7 @@ async def main_async() -> None:
             "Real endpoint/model requests and repository commands; serving versions and load affect results.",
             "ASV canonicalizes both baseline and speculative tool observations; pytest duration is omitted from the target context.",
             "The pytest abstraction assumes outcome counts and exit code suffice for this task; this assumption is not a task-quality guarantee.",
+            "Cancellation latency measures local asyncio task cleanup, not confirmed remote provider abort or compute savings.",
             "A single run is not a general performance or task-quality guarantee.",
         ],
     }

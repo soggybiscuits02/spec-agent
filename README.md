@@ -6,9 +6,9 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Status](https://img.shields.io/badge/status-research_prototype-orange.svg)]()
 
-`spec-agent` is an experimental runtime that overlaps a predicted tool response and a target model's next continuation with the real tool call. A verification gate accepts or rejects the prediction; misses are recomputed using the real output. A hit can reduce one agent's critical-path wait when prediction plus continuation completes before the tool. It does not imply that the GPU would otherwise be idle—serving systems may schedule other requests—or guarantee a task-level speedup.
+`spec-agent` is an experimental runtime that races real tool execution against one or more predicted observations. Candidate continuations are launched only after predictions exist; once the real observation is available, losing local tasks are cancelled and the matching branch is retained, or corrected reasoning runs on the real result. Local asyncio cancellation does not prove provider-side inference stopped. A verified hit can reduce critical-path wait in favorable conditions; this does not imply that the GPU would otherwise be idle or guarantee task-level speedup.
 
-> **Honest scope:** this repository includes real subprocess benchmarks and an optional full live-model benchmark. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in tool trace is a measurement from one environment, and its replay predictor is a warm exact-output cache—not a learned world model. The runtime snapshots Python history; it does not implement provider KV-cache rollback.
+> **Honest scope:** this repository includes real subprocess benchmarks and an opt-in live-model pipeline runner. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in trace is a tool-only measurement from one environment. An experimental Dirichlet-categorical predictor learns from actual observations only when supplied a caller-defined file fingerprint; the warm exact-output cache is separate. The runtime snapshots Python history; it does not implement provider KV-cache rollback or transactional filesystem rollback.
 
 ## How it works
 
@@ -72,10 +72,10 @@ export SPEC_AGENT_BASE_URL=http://localhost:8000/v1
 export SPEC_AGENT_API_KEY=EMPTY
 export SPEC_AGENT_TARGET_MODEL=your-target-model
 export SPEC_AGENT_WORLD_MODEL=your-world-model
-python benchmarks/benchmark_live_model.py --steps 10
+python benchmarks/benchmark_pipeline.py --steps 10 --branches 1
 ```
 
-The script runs real model requests and a fixed allowlist of repository commands in sequential, always-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled and uses ASV to pass canonical states to both target branches. It writes per-step timing, routing, verification, and available provider-usage counters to JSON. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
+The runner makes real model requests and runs a fixed allowlist of repository commands in sequential, preemptive-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled and uses ASV to pass canonical states to both target branches. The target streams by default and the report records per-step timing, verification, branch count, local cancellation duration, time-to-first-token/chunk counts, model usage where exposed, and adaptive routing. Use `--disable-streaming` for compatibility. `--include-stream-usage` requests a final usage chunk when supported; a cancelled stream may close before it arrives, so exact token counts can remain unavailable. `--branches K` (1–16) bounds concurrent outcomes; the OpenAI-compatible world model requests a JSON outcome list when K>1. Model-reported probabilities are uncalibrated suggestions, and every branch is verified against the real result. Adaptive width selection is enabled for a Bayesian predictor when the caller supplies per-branch compute-unit estimates; without them the gate caps adaptive routing at K=1. The current LLM-reported probabilities are not used as calibrated adaptive inputs. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
 
 Benchmark methods, limitations, and reporting expectations are documented in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
 
@@ -143,29 +143,46 @@ history, elapsed, verified, decision = await engine.execute_step_adaptive(histor
 print(decision.reason, decision.expected_saving_ms, verified)
 ```
 
+### Online outcome predictor
+
+`BayesianOutcomeModel` is an optional in-memory categorical predictor. It learns only from actual tool results observed by the engine, keyed by the registered tool call and a caller-supplied context fingerprint. For filesystem-dependent calls, `WorkspaceFingerprint` hashes the dependencies you declare; a changed fingerprint evicts the old outcome support for that call. A cold key or unsafe/unreadable dependency abstains. This is not an LLM world model, general predictor, or calibrated quality guarantee.
+
+```python
+from spec_agent import BayesianOutcomeModel, SpeculativeAgentEngine, WorkspaceFingerprint
+
+fingerprint = WorkspaceFingerprint(
+    ".",
+    dependencies=lambda call: ["pyproject.toml", "src/spec_agent/core/engine.py"],
+)
+world_model = BayesianOutcomeModel(fingerprint, alpha=1.0)
+engine = SpeculativeAgentEngine(
+    target, world_model, max_speculative_branches=2,
+)
+```
+
+Declare all relevant dependencies for each tool. Missing dependencies can create stale predictions; overly broad dependencies reduce useful cache reuse and make hashing expensive. For a Git-visible digest, use `GitWorkspaceFingerprint(root)` and optionally set `persistence_path=".spec_agent_cache/bayesian_state.json"`. That digest includes HEAD, tracked diffs, and non-ignored untracked file contents; ignored files and external process inputs are not captured, and tracked workspace edits invalidate prior predictions for the call. By default, the model stores output text in process memory. Optional JSON persistence is explicit, atomic, and written with restrictive file permissions; the state may contain sensitive arguments and outputs, so choose a private ignored path and retention policy. Concurrent processes do not share a live in-memory posterior.
+
 ## Latency model
 
-Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` world-model latency, `T_r` target continuation latency, `T_v` verification/commit overhead, `T_oh` scheduling overhead, and `T_rb` extra corrective work on a miss. Define `A=max(T_e,T_s+T_{r,hat})`:
+Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` prediction latency, `T_r_hat` candidate continuation latency, `T_r` corrected continuation latency, `T_v` verification cost, and `T_oh` orchestration cost. Let `D=max(T_e,T_s)` and `C_eff` be local cancellation delay only if the candidate is still in flight when a mismatch is detected. Then
 
 \[
-T_{seq}=T_c+T_e+T_r,\qquad
-T_{hit}=T_c+A+T_v+T_{oh},\qquad
-T_{miss}=T_c+A+T_v+T_{oh}+T_{rb}.
+T_{seq}=T_c+T_e+T_r,\quad
+T_{hit}=T_c+\max(T_e,T_s+T_{r,hat})+T_v+T_{oh},
 \]
-
-For fixed point estimates and acceptance probability `p`, the adaptive gate's break-even condition is
-
 \[
-T_e+T_r-A > T_v+T_{oh}+(1-p)T_{rb}.
+T_{miss}=T_c+D+C_{eff}+T_v+T_{oh}+T_r
 \]
 
-These equations assume ideal overlap and omit queuing, resource contention, cancellation, and provider overhead. Under deterministic target inference and identical accepted inputs, one-step continuation equivalence follows; this is conditional, not an unconditional zero-degradation guarantee. Full definitions, derivations, assumptions, and proofs are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
+under the stage-model assumptions in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md). Preemption can avoid waiting for doomed local continuation work, but does not guarantee misses are no slower than sequential: prediction delay, verification overhead, contention, and provider-side continuation after cancellation can still cost time or money. A `K`-branch tree can increase hit coverage but also multiplies concurrent inference and cancellation cost; no speedup follows merely from increasing `K`.
+
+These are conditional models, not an unconditional zero-degradation guarantee. Full derivations and assumptions are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
 
 ## Repository map
 
 ```text
 src/spec_agent/
-  core/       async runtime, adaptive cost gate, verifier, history transactions
+  core/       async runtime, preemptive verification, bounded branches, Bayesian predictor, adaptive gate
   models/     model protocols and OpenAI-compatible target/world adapters
   tools/      guarded subprocess, replay cache, and opt-in pytest canonicalizer
 docs/         architecture, formal model/proofs, benchmark protocol

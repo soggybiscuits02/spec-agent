@@ -16,8 +16,8 @@ Times measured after the tool call has been generated:
 - `T_r`: corrected target continuation latency
 - `T_v`: verification and commit overhead
 - `T_oh`: orchestration/scheduling overhead not already included in measured stages
-- `T_rb`: extra work after a miss, including corrected continuation and any provider restore cost
-- `p`: probability the configured verifier accepts the prediction
+- `C_eff`: local cancellation delay if a mismatch is detected while a candidate task is still pending; remote cancellation is not assumed
+- `p`: probability the configured verifier accepts at least one enumerated prediction
 
 The tool-call generation cost `T_c` is common to baseline and STE and is shown explicitly in the equations.
 
@@ -31,74 +31,68 @@ T_{seq} = T_c + T_e + T_r.
 
 The target waits for the real result before computing its continuation.
 
-## 3. Speculative latency
+## 3. Preemptive speculative latency
 
-Prediction and the real tool run concurrently; the target continuation starts after the predicted output is available. Define the common concurrent phase
+The runtime starts prediction and the real tool concurrently. The speculative target continuation starts only after a prediction is available. If the real observation becomes available while that continuation is still pending, the verifier runs immediately; on a mismatch the local continuation task is cancelled before corrected reasoning starts.
 
-\[
-A = \max(T_e, T_s + T_{r,hat}).
-\]
+Let
 
-For a verified hit:
+- `D = max(T_e, T_s)`: earliest time both the real observation and prediction are available;
+- `C_eff`: cancellation delay if the candidate continuation is still running at `D`, otherwise zero;
+- `T_r_hat`: candidate continuation duration;
+- `T_r`: corrected continuation duration;
+- `T_v + T_oh`: verification and orchestration overhead.
 
-\[
-T_{hit} = T_c + A + T_v + T_{oh}.
-\]
-
-For a miss, the speculative continuation is discarded and corrective work runs after verification:
+A verified hit has latency
 
 \[
-T_{miss} = T_c + A + T_v + T_{oh} + T_{rb}.
+T_{hit}=T_c+\max(T_e,T_s+T_{r,hat})+T_v+T_{oh}.
 \]
 
-These expressions omit queuing, provider scheduling, serialization, cancellation, resource contention, and distributional effects unless those are explicitly included in the measured terms.
+A miss has latency, under this stage model,
+
+\[
+T_{miss}=T_c+D+\mathbf{1}[T_s\le T_e<T_s+T_{r,hat}]C_{eff}+T_v+T_{oh}+T_r.
+\]
+
+When the tool finishes before the prediction, a known mismatch can avoid launching the speculative continuation altogether. If the candidate finishes before the tool, it cannot be cancelled, but it does not add wall-clock wait beyond the tool completion in this model. These equations omit shared-provider queueing, compute contention, request billing, serialization, tool side effects, and cancellation that fails to propagate beyond the local task. In particular, cancelling an asyncio task does **not** prove the remote inference server stopped generation.
 
 ## 4. Expected-cost break-even gate
 
-For fixed point estimates of `T_e`, `T_s`, `T_r_hat`, `T_r`, `T_v`, `T_oh`, and `T_rb`, the sequential and expected speculative latencies are
+For fixed estimates and an acceptance probability `p`, the expected latency is
 
 \[
-T_{seq} = T_c + T_e + T_r,
+\mathbb{E}[T_{STE}]=pT_{hit}+(1-p)T_{miss}.
 \]
+
+Equivalently, after cancelling the common tool-call generation term,
 
 \[
-\mathbb{E}[T_{STE}] = T_c + A + T_v + T_{oh} + (1-p)T_{rb}.
+\mathbb{E}[T_{STE}]<T_{seq}
+\iff T_e+T_r >
+ p\max(T_e,T_s+T_{r,hat})
+ +(1-p)\left(D+C_{eff}+T_v+T_{oh}+T_r\right)
+ +p(T_v+T_{oh}).
 \]
 
-Therefore the exact point-estimate break-even condition is
+Here `C_eff` is zero outside the cancellation window and should be estimated from traces, not assumed to be one millisecond. The implementation's adaptive gate uses a simplified per-tool point estimate of these terms. It is a routing heuristic, not a statistical guarantee; production calibration should retain per-request traces, model queue/load, actual cancellation outcomes, and correlated hit/miss latency.
+
+Preemptive cancellation can reduce **wasted candidate work** and can avoid waiting for a long candidate continuation after a mismatch. It does **not** imply that a miss is never slower than sequential execution. For example, if `T_s > T_e`, detection waits for the predictor; verification/orchestration add overhead; and a remote provider may continue generating after local cancellation. Even when `T_s \le T_e`, positive verification and orchestration costs can make a miss slightly slower than the sequential path. A no-worse-than-sequential bound would require additional assumptions and a fallback mechanism with bounded detection, cancellation, and correction costs; those are not established here.
+
+If `T_{r,hat}=T_r=R`, the gross hit-path saving before verification and orchestration is
 
 \[
-\boxed{\mathbb{E}[T_{STE}] < T_{seq}
-\iff T_e + T_r - \max(T_e,T_s+T_{r,hat})
-> T_v + T_{oh} + (1-p)T_{rb}.}
+G=T_e+R-\max(T_e,T_s+R)=\min(R,T_e-T_s).
 \]
 
-This is the rule used by `AdaptiveSpeculationGate` with online per-tool estimates. In a stochastic deployment, replace the point estimates with the joint expectation
-
-\[
-\mathbb{E}\!\left[T_e + T_r - \max(T_e,T_s+T_{r,hat}) - T_v - T_{oh} - (1-V)T_{rb}\right] > 0,
-\]
-
-where `V` is the configured verifier's accept indicator. The terms can be correlated; multiplying marginal means or hit rate may be inaccurate. The current online gate is a practical point-estimate router, not a confidence-bound guarantee.
-
-If `T_{r,hat}=T_r=R`, the gross hit-path saving before verification and orchestration cost is
-
-\[
-G = T_e+R - \max(T_e,T_s+R) = \min(R,T_e-T_s).
-\]
-
-Thus a fast tool with `T_e \le T_s` has non-positive gross savings even before miss cost. A confidence threshold can further require `p \ge \tau`. Fixed latency cutoffs such as 20ms or 100ms are deployment heuristics, not universal break-even constants.
-
-### Derivation
-
-The expectation has two outcomes. With probability `p`, time after the tool call is `A+T_v+T_oh`. With probability `1-p`, it is `A+T_v+T_oh+T_rb`. Taking their weighted sum gives `A+T_v+T_oh+(1-p)T_rb`. Subtracting that from the sequential remainder `T_e+T_r` yields the boxed inequality. No independence assumption is needed for the fixed point-estimate formula; the stochastic expression retains the joint expectation explicitly. ∎
+Thus a fast tool with `T_e\le T_s` has non-positive gross hit-path savings even before overhead. A confidence threshold can further require `p\ge\tau`. Fixed latency cutoffs are deployment heuristics, not universal break-even constants.
 
 ### Illustrative point-estimate cases
 
-These values illustrate the equation; they are not measured benchmark results.
+These values illustrate the equations; they are not measured benchmark results.
 
-- **Fast tool:** `T_e=4ms`, `T_s=15ms`, `R=450ms`, `p=0.8`, `T_v+T_oh=2ms`, `T_rb=450ms`. Gross saving is `min(450, 4-15)=-11ms`; expected saving is `-11-2-0.2(450)=-103ms`. The gate bypasses speculation.
-- **Heavy tool:** `T_e=800ms`, `T_s=20ms`, `R=400ms`, `p=0.8`, `T_v+T_oh=2ms`, `T_rb=400ms`. Gross saving is `min(400,780)=400ms`; expected saving is `400-2-80=318ms`. The point estimate favors speculation.
+- **Fast tool:** `T_e=4ms`, `T_s=15ms`, `T_r_hat=T_r=450ms`, `p=0.8`, `T_v+T_oh=2ms`. The candidate is not launched until the prediction arrives; both hit and miss estimates are `467ms`, versus `454ms` sequential. The point estimate disfavors speculation.
+- **Heavy tool:** `T_e=800ms`, `T_s=20ms`, `T_r_hat=T_r=400ms`, `p=0.8`, `T_v+T_oh=2ms`. The hit estimate is `802ms`, the miss estimate is `1202ms` (candidate finished before the tool in this simplified case), and expected latency is `882ms`, versus `1200ms` sequential. This is illustrative only; it assumes no contention or provider-side cost effects.
 
 Actual benchmark data must replace these illustrative inputs before drawing deployment conclusions.
 
@@ -164,11 +158,31 @@ The OpenAI-compatible adapters record `prompt_tokens_details.cached_tokens` or a
 
 ## 7. Expected latency under random outcomes
 
-For a hit probability `p`, a simple expected-latency expression is
+For a single candidate and a hit indicator `V`, the correct expectation should retain conditional latency distributions:
 
 \[
-\mathbb{E}[T_{STE}] = T_c + p\,\mathbb{E}[A+T_v+T_{oh}\mid hit]
-+ (1-p)\,\mathbb{E}[A+T_v+T_{oh}+T_{rb}\mid miss].
+\mathbb{E}[T_{STE}] = T_c + \Pr(V=1)\,\mathbb{E}[\max(T_e,T_s+T_{r,hat})+T_v+T_{oh}\mid V=1]
++ \Pr(V=0)\,\mathbb{E}[D+C_{eff}+T_v+T_{oh}+T_r\mid V=0],
 \]
 
-The conditional expectations matter: hit rate may correlate with tool latency, output size, or model difficulty. Report hit/miss counts, percentiles, costs, and task quality alongside wall time.
+where `D=max(T_e,T_s)` and `C_eff` is zero unless a candidate is still active when a mismatch is detected. Tool latency, predictor confidence, candidate latency, and acceptance can be correlated; marginal averages multiplied by a global hit rate need not be valid. Report trace-level hit/miss data, p50/p95/p99 latency, cancellation requests and acknowledgments, resource use, inference cost, and task quality.
+
+For a top-`K` outcome set, let `q_k` be the supplied posterior mass that the real abstract state matches branch `k`, and let `q_0=1-Σq_k` be residual mass not covered by the candidates. Branches are not independent successes: at most one canonical state matches a given real observation. The implementation's width selector enumerates the point-estimate objective
+
+\[
+J(K)=P_K H_K+(1-P_K)M_K+\lambda\sum_{j=1}^{K}c_j,
+\qquad P_K=\sum_{j=1}^{K}q_j,
+\]
+
+For this implementation's stage estimator, define `κ(K)=1+α(K-1)`, `D=max(T_e,T_s)`, `W=T_s+κ(K)T_{r,hat}`, and `I_K=1` iff `T_s≤T_e<W`. Let `C` be the estimated local cancellation latency and `O=T_v+T_oh`. Then
+
+\[
+H_K=\max(T_e,W)+O+I_K(K-1)C,\qquad
+M_K=D+T_r+O+I_KKC.
+\]
+
+The factors `(K-1)` and `K` are conservative linear estimates for tearing down losers on a hit or all active branches on a miss; real async closes occur concurrently and actual wall time/resource cost must be measured. `c_j` is caller-supplied compute work for branch `j`, and `λ` converts those units into latency-equivalent cost. For candidates with a shared Dirichlet concentration `A`, the implementation applies a mean-minus-standard-deviation penalty, `max(0,P_K-z√(P_K(1-P_K)/(A+1)))`, to the hit mass (default `z=1`). This is a risk heuristic, not an exact credible interval or frequentist calibration guarantee. `K=0` is sequential; if posterior inspection already ran, its measured selection time is added to that route's cost too. The engine chooses the enumerated width with the lowest objective, not a greedy marginal rule. This is optimal only for the specified point estimates and objective, not for the unknown real latency/resource distribution. Model-reported probabilities that are not calibrated, unmeasured branch costs, shared-server queues, and cancellation/resource correlation invalidate any claim of globally optimal `K`.
+
+A useful benchmark must include the concurrent cost of launching up to `K` target continuations, cancellation of losing branches, provider billing, and the correction path for `q_0`. A larger `K` can improve coverage while making inference cost and contention worse; no monotone latency improvement follows from adding branches.
+
+The bundled Bayesian categorical predictor is deliberately limited to observed output strings under an exact call key and caller-provided workspace fingerprint. Its Dirichlet posterior describes frequency under the model's selected support plus an unknown category; it is not a guarantee that outcomes are exchangeable, stable, calibrated, or task-sufficient. `GitWorkspaceFingerprint` hashes HEAD, tracked diffs, and non-ignored untracked file contents, but not ignored files, environment variables, external services, or all submodule runtime state. Optional JSON persistence is atomic and uses restrictive file modes, but its contents may include sensitive arguments/output and require user-controlled retention. Production use requires representative calibration, multi-process consistency semantics, a privacy policy, resource budgets, and validation of the dependency set.

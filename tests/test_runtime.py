@@ -309,7 +309,7 @@ def test_adaptive_gate_uses_expected_cost_break_even_equation():
         verification_overhead_ms=1.0,
         known_fast_tools=set(),
     ).evaluate("quick")
-    assert fast.expected_saving_ms == approx(-238.0)
+    assert fast.expected_saving_ms == approx(-13.0)
     assert not fast.should_speculate
 
     heavy = AdaptiveSpeculationGate(

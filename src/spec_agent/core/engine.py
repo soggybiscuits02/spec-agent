@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Mapping, TypeAlias
+from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeAlias
 
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .memory import HistoryTransaction, SpeculativeMemory
+from .prediction import OutcomePrediction
 from .verifier import AbstractStateExtractor, AbstractToolState, VerificationGate, VerificationMode
 
 History: TypeAlias = list[dict[str, Any]]
 TargetModel: TypeAlias = Callable[[History], Awaitable[Mapping[str, Any]]]
 WorldModel: TypeAlias = Callable[["ToolCall", History], Awaitable[str]]
 ToolExecutor: TypeAlias = Callable[["ToolCall"], Awaitable[str]]
+MAX_SPECULATIVE_BRANCHES = 16
 
 
 @dataclass(frozen=True)
@@ -38,9 +41,7 @@ class _SpeculativeCandidate:
     raw_output: str
     normalized_observation: str
     abstract_state: AbstractToolState | None
-    thought: Mapping[str, Any]
-    prediction_latency_ms: float
-    continuation_latency_ms: float
+    probability: float
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,8 @@ class _SpeculationOutcome:
     prediction_latency_ms: float | None
     continuation_latency_ms: float | None
     rollback_latency_ms: float | None
+    cancellation_latency_ms: float | None = None
+    branch_count: int = 0
 
 
 class SpeculativeAgentEngine:
@@ -74,6 +77,10 @@ class SpeculativeAgentEngine:
         abstract_state_extractor: AbstractStateExtractor | None = None,
         memory: SpeculativeMemory | None = None,
         adaptive_gate: AdaptiveSpeculationGate | None = None,
+        max_speculative_branches: int = 1,
+        adaptive_compute_units_per_branch: Sequence[float] | None = None,
+        adaptive_compute_weight_ms_per_unit: float = 0.0,
+        adaptive_contention_alpha: float = 0.1,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -83,8 +90,32 @@ class SpeculativeAgentEngine:
         self.abstract_state_extractor = abstract_state_extractor
         if VerificationMode(verification_mode) is VerificationMode.ABSTRACT and abstract_state_extractor is None:
             raise ValueError("abstract verification requires an abstract_state_extractor")
+        if not 1 <= max_speculative_branches <= MAX_SPECULATIVE_BRANCHES:
+            raise ValueError(
+                f"max_speculative_branches must be between 1 and {MAX_SPECULATIVE_BRANCHES}"
+            )
         self.memory = memory or SpeculativeMemory()
         self.adaptive_gate = adaptive_gate
+        if adaptive_compute_weight_ms_per_unit < 0 or not math.isfinite(adaptive_compute_weight_ms_per_unit):
+            raise ValueError("adaptive compute weight must be finite and non-negative")
+        if adaptive_contention_alpha < 0 or not math.isfinite(adaptive_contention_alpha):
+            raise ValueError("adaptive contention alpha must be finite and non-negative")
+        if adaptive_compute_weight_ms_per_unit > 0 and adaptive_compute_units_per_branch is None:
+            raise ValueError("positive adaptive compute weight requires per-branch compute units")
+        if adaptive_compute_units_per_branch is not None:
+            if len(adaptive_compute_units_per_branch) < max_speculative_branches:
+                raise ValueError("adaptive compute-unit estimates must cover the branch cap")
+            if any(not math.isfinite(value) or value < 0 for value in adaptive_compute_units_per_branch):
+                raise ValueError("adaptive compute-unit estimates must be finite and non-negative")
+        self.max_speculative_branches = max_speculative_branches
+        self.adaptive_compute_units_per_branch = (
+            tuple(adaptive_compute_units_per_branch)
+            if adaptive_compute_units_per_branch is not None else None
+        )
+        self.adaptive_compute_weight_ms_per_unit = adaptive_compute_weight_ms_per_unit
+        self.adaptive_contention_alpha = adaptive_contention_alpha
+        self.last_step_metrics: dict[str, Any] = {}
+        self._predictor_observation_error: str | None = None
 
     async def execute_step_sequential(
         self, history: History, tool_executor: ToolExecutor
@@ -93,8 +124,17 @@ class SpeculativeAgentEngine:
         started = time.perf_counter()
         snapshot = deepcopy(history)
         call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
-        updated, _tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
-        return updated, time.perf_counter() - started
+        updated, tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
+        elapsed = time.perf_counter() - started
+        self.last_step_metrics = {
+            "tool_latency_ms": tool_latency_ms,
+            "verified": None,
+            "branch_count": 0,
+            "cancellation_latency_ms": None,
+            "predictor_observation_error": self._predictor_observation_error,
+            "elapsed_seconds": elapsed,
+        }
+        return updated, elapsed
 
     async def execute_step_speculative(
         self, history: History, tool_executor: ToolExecutor
@@ -109,7 +149,19 @@ class SpeculativeAgentEngine:
         snapshot = transaction.snapshot
         call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
         outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
-        return outcome.history, time.perf_counter() - started, outcome.verified
+        elapsed = time.perf_counter() - started
+        self.last_step_metrics = {
+            "tool_latency_ms": outcome.tool_latency_ms,
+            "prediction_latency_ms": outcome.prediction_latency_ms,
+            "continuation_latency_ms": outcome.continuation_latency_ms,
+            "rollback_latency_ms": outcome.rollback_latency_ms,
+            "cancellation_latency_ms": outcome.cancellation_latency_ms,
+            "branch_count": outcome.branch_count,
+            "verified": outcome.verified,
+            "predictor_observation_error": self._predictor_observation_error,
+            "elapsed_seconds": elapsed,
+        }
+        return outcome.history, elapsed, outcome.verified
 
     async def execute_step_adaptive(
         self,
@@ -132,13 +184,76 @@ class SpeculativeAgentEngine:
         snapshot = deepcopy(history)
         call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
         decision = selected_gate.evaluate(call.name)
-        if not decision.should_speculate:
+        selected_width = 1 if decision.should_speculate else 0
+        precomputed_predictions: Sequence[OutcomePrediction] | None = None
+        branch_selection_ms = 0.0
+        branch_selection_error: str | None = None
+        posterior_provider = getattr(self.world_model, "posterior_outcomes", None)
+        cold_known_fast = (
+            call.name in selected_gate.known_fast_tools
+            and not selected_gate.profile(call.name).latencies_ms
+            and selected_gate.profile(call.name).total == 0
+        )
+        if (
+            self.max_speculative_branches > 1
+            and callable(posterior_provider)
+            and not cold_known_fast
+        ):
+            selection_started = time.perf_counter()
+            try:
+                posterior = sorted(
+                    posterior_provider(call, self.max_speculative_branches),
+                    key=lambda item: (-item.probability, item.output),
+                )
+                branch_selection_ms = (time.perf_counter() - selection_started) * 1000
+                decision = selected_gate.choose_branch_width(
+                    call.name,
+                    posterior,
+                    max_branches=self.max_speculative_branches,
+                    compute_units_per_branch=self.adaptive_compute_units_per_branch,
+                    compute_weight_ms_per_unit=self.adaptive_compute_weight_ms_per_unit,
+                    contention_alpha=self.adaptive_contention_alpha,
+                    selection_overhead_ms=branch_selection_ms,
+                )
+                selected_width = decision.branch_width
+                if selected_width:
+                    precomputed_predictions = posterior[:selected_width]
+            except Exception as exc:
+                branch_selection_ms = (time.perf_counter() - selection_started) * 1000
+                branch_selection_error = f"{type(exc).__name__}: {exc}"
+                decision = selected_gate.choose_branch_width(
+                    call.name,
+                    [],
+                    max_branches=self.max_speculative_branches,
+                    selection_overhead_ms=branch_selection_ms,
+                )
+                selected_width = 0
+
+        if selected_width == 0:
             updated, tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
             selected_gate.record_tool_latency(call.name, tool_latency_ms)
-            return updated, time.perf_counter() - started, None, decision
+            elapsed = time.perf_counter() - started
+            self.last_step_metrics = {
+                "tool_latency_ms": tool_latency_ms,
+                "verified": None,
+                "branch_count": 0,
+                "branch_selection_ms": branch_selection_ms,
+                "branch_selection_error": branch_selection_error,
+                "cancellation_latency_ms": None,
+                "predictor_observation_error": self._predictor_observation_error,
+                "elapsed_seconds": elapsed,
+            }
+            return updated, elapsed, None, decision
 
         transaction = self.memory.begin(snapshot)
-        outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
+        outcome = await self._continue_speculative(
+            snapshot,
+            call,
+            tool_executor,
+            transaction,
+            max_branches=selected_width,
+            precomputed_predictions=precomputed_predictions,
+        )
         selected_gate.record_telemetry(
             call.name,
             tool_latency_ms=outcome.tool_latency_ms,
@@ -146,8 +261,38 @@ class SpeculativeAgentEngine:
             prediction_latency_ms=outcome.prediction_latency_ms,
             continuation_latency_ms=outcome.continuation_latency_ms,
             rollback_latency_ms=outcome.rollback_latency_ms,
+            cancellation_latency_ms=outcome.cancellation_latency_ms,
         )
-        return outcome.history, time.perf_counter() - started, outcome.verified, decision
+        elapsed = time.perf_counter() - started
+        self.last_step_metrics = {
+            "tool_latency_ms": outcome.tool_latency_ms,
+            "prediction_latency_ms": outcome.prediction_latency_ms,
+            "branch_selection_ms": branch_selection_ms,
+            "continuation_latency_ms": outcome.continuation_latency_ms,
+            "rollback_latency_ms": outcome.rollback_latency_ms,
+            "cancellation_latency_ms": outcome.cancellation_latency_ms,
+            "branch_count": outcome.branch_count,
+            "branch_selection_ms": branch_selection_ms,
+            "branch_selection_error": branch_selection_error,
+            "verified": outcome.verified,
+            "predictor_observation_error": self._predictor_observation_error,
+            "elapsed_seconds": elapsed,
+        }
+        return outcome.history, elapsed, outcome.verified, decision
+
+    def _observe_real_output(self, call: ToolCall, output: str) -> None:
+        """Feed actual observations to optional synchronous online predictors."""
+        self._predictor_observation_error = None
+        observer = getattr(self.world_model, "observe", None)
+        if not callable(observer):
+            return
+        try:
+            observer(call, output)
+        except Exception as exc:
+            # Learning must not fail the user's actual tool operation. The
+            # failure is surfaced in the per-step telemetry and prediction
+            # remains fail-closed on subsequent cache misses.
+            self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
 
     async def _continue_sequential(
         self, snapshot: History, call: ToolCall, tool_executor: ToolExecutor
@@ -156,6 +301,7 @@ class SpeculativeAgentEngine:
         real_output = await tool_executor(call)
         if not isinstance(real_output, str):
             raise TypeError("tool executor must return a string")
+        self._observe_real_output(call, real_output)
         tool_latency_ms = (time.perf_counter() - tool_started) * 1000
         updated = self._with_tool_result(snapshot, call, self._normalized_observation(real_output))
         thought = await self.target_llm(deepcopy(updated))
@@ -168,7 +314,18 @@ class SpeculativeAgentEngine:
         call: ToolCall,
         tool_executor: ToolExecutor,
         transaction: HistoryTransaction,
+        *,
+        max_branches: int | None = None,
+        precomputed_predictions: Sequence[OutcomePrediction] | None = None,
     ) -> _SpeculationOutcome:
+        """Race real execution against bounded outcome branches.
+
+        Prediction and the real tool start together. Candidate continuations
+        start only after predictions exist. Once the real observation is
+        available, matching branches are retained and every losing local task
+        is cancelled before corrected reasoning begins. Remote provider work
+        may continue despite local task cancellation.
+        """
         async def timed_tool() -> tuple[str, float]:
             tool_started = time.perf_counter()
             output = await tool_executor(call)
@@ -176,102 +333,270 @@ class SpeculativeAgentEngine:
                 raise TypeError("tool executor must return a string")
             return output, (time.perf_counter() - tool_started) * 1000
 
+        branch_limit = self.max_speculative_branches if max_branches is None else max_branches
+        if not 1 <= branch_limit <= MAX_SPECULATIVE_BRANCHES:
+            raise ValueError(
+                f"max_branches must be between 1 and {MAX_SPECULATIVE_BRANCHES}"
+            )
         real_task = asyncio.create_task(timed_tool())
-        speculation_task = asyncio.create_task(self._speculative_continuation(call, snapshot))
-        try:
-            done, _ = await asyncio.wait(
-                {real_task, speculation_task}, return_when=asyncio.FIRST_EXCEPTION
+        prediction_task = asyncio.create_task(
+            self._predict_candidates(
+                call, snapshot, branch_limit, precomputed_predictions=precomputed_predictions
             )
-            if real_task in done and (
-                real_task.cancelled() or real_task.exception() is not None
-            ):
-                speculation_task.cancel()
-            real_result, speculative_result = await asyncio.gather(
-                real_task, speculation_task, return_exceptions=True
-            )
-        except asyncio.CancelledError:
-            real_task.cancel()
-            speculation_task.cancel()
-            await asyncio.gather(real_task, speculation_task, return_exceptions=True)
-            self.memory.rollback(transaction)
-            raise
+        )
+        continuation_tasks: dict[int, asyncio.Task[tuple[Mapping[str, Any], float]]] = {}
+        transaction_finalized = False
 
-        if isinstance(real_result, BaseException):
-            self.memory.rollback(transaction)
-            raise real_result
+        def commit_transaction() -> None:
+            nonlocal transaction_finalized
+            self.memory.commit(transaction)
+            transaction_finalized = True
 
-        real_output, tool_latency_ms = real_result
-        actual_state: AbstractToolState | None = None
-        actual_observation = real_output
-        if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
-            try:
-                actual_state, actual_observation = self._abstract_observation(real_output)
-            except Exception:
-                self.memory.rollback(transaction)
-                raise
+        async def cancel_and_drain(tasks: list[asyncio.Task[Any]]) -> float:
+            pending = [task for task in tasks if not task.done()]
+            started = time.perf_counter() if pending else 0.0
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            return (time.perf_counter() - started) * 1000 if pending else 0.0
 
-        candidate: _SpeculativeCandidate | None = None
-        prediction_ms: float | None = None
-        continuation_ms: float | None = None
-        if isinstance(speculative_result, BaseException):
-            accepted = False
-        else:
-            candidate = speculative_result
-            prediction_ms = candidate.prediction_latency_ms
-            continuation_ms = candidate.continuation_latency_ms
+        def matched_branch(
+            candidates: list[_SpeculativeCandidate], real_output: str
+        ) -> tuple[int | None, str]:
+            actual_observation = real_output
+            actual_state: AbstractToolState | None = None
             if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
-                accepted = (
-                    candidate.abstract_state is not None
-                    and actual_state is not None
-                    and candidate.abstract_state.equivalent_to(actual_state)
+                actual_state, actual_observation = self._abstract_observation(real_output)
+            for index, candidate in enumerate(candidates):
+                if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+                    matches = (
+                        candidate.abstract_state is not None
+                        and actual_state is not None
+                        and candidate.abstract_state.equivalent_to(actual_state)
+                    )
+                else:
+                    matches = self.verifier.verify(
+                        candidate.raw_output,
+                        real_output,
+                        mode=self.verification_mode,
+                        semantic_verifier=self.semantic_verifier,
+                    )
+                if matches:
+                    return index, actual_observation
+            return None, actual_observation
+
+        async def corrected(
+            real_output: str,
+            tool_latency_ms: float,
+            actual_observation: str,
+            *,
+            prediction_ms: float | None,
+            continuation_ms: float | None,
+            cancel_ms: float | None = None,
+        ) -> _SpeculationOutcome:
+            nonlocal transaction_finalized
+            rollback_started = time.perf_counter()
+            rollback = self.memory.rollback(transaction)
+            transaction_finalized = True
+            corrected_history = self._with_tool_result(rollback, call, actual_observation)
+            corrected_thought = await self.target_llm(deepcopy(corrected_history))
+            corrected_history.append({"role": "assistant", "content": self._content(corrected_thought)})
+            rollback_ms = (time.perf_counter() - rollback_started) * 1000
+            return _SpeculationOutcome(
+                corrected_history, False, tool_latency_ms, prediction_ms,
+                continuation_ms, rollback_ms, cancel_ms, len(candidates),
+            )
+
+        try:
+            # A real tool error should not leave predictor requests running.
+            while not prediction_task.done():
+                waiters = {prediction_task}
+                if not real_task.done():
+                    waiters.add(real_task)
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                if real_task in done and real_task.exception() is not None:
+                    await cancel_and_drain([prediction_task])
+                    raise real_task.exception()  # type: ignore[misc]
+
+            try:
+                candidates, prediction_ms = prediction_task.result()
+            except Exception:
+                # Predictor errors fail closed; the sole real tool observation
+                # still receives an ordinary target continuation.
+                candidates, prediction_ms = [], None
+
+            # If the tool completed before predictions were ready, compare now
+            # and launch only the matching branch. A known miss spawns no doomed
+            # candidate continuation.
+            if real_task.done():
+                real_output, tool_latency_ms = real_task.result()
+                self._observe_real_output(call, real_output)
+                branch_index, actual_observation = matched_branch(candidates, real_output)
+                if branch_index is None:
+                    return await corrected(
+                        real_output, tool_latency_ms, actual_observation,
+                        prediction_ms=prediction_ms, continuation_ms=None,
+                    )
+                candidate = candidates[branch_index]
+                continuation_task = asyncio.create_task(
+                    self._continue_candidate(snapshot, call, candidate.normalized_observation)
                 )
-            else:
-                accepted = self.verifier.verify(
-                    candidate.raw_output,
-                    real_output,
-                    mode=self.verification_mode,
-                    semantic_verifier=self.semantic_verifier,
+                try:
+                    thought, continuation_ms = await continuation_task
+                except Exception:
+                    return await corrected(
+                        real_output, tool_latency_ms, actual_observation,
+                        prediction_ms=prediction_ms, continuation_ms=None,
+                    )
+                committed = self._with_tool_result(
+                    snapshot, call, candidate.normalized_observation
+                )
+                committed.append({"role": "assistant", "content": self._content(thought)})
+                commit_transaction()
+                return _SpeculationOutcome(
+                    committed, True, tool_latency_ms, prediction_ms,
+                    continuation_ms, None, None, len(candidates),
                 )
 
-        if accepted and candidate is not None:
+            for index, candidate in enumerate(candidates):
+                continuation_tasks[index] = asyncio.create_task(
+                    self._continue_candidate(snapshot, call, candidate.normalized_observation)
+                )
+
+            if continuation_tasks:
+                await asyncio.wait(
+                    {real_task, *continuation_tasks.values()},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if real_task.done() and real_task.exception() is not None:
+                    await cancel_and_drain(list(continuation_tasks.values()))
+                    raise real_task.exception()  # type: ignore[misc]
+            real_output, tool_latency_ms = await real_task
+            self._observe_real_output(call, real_output)
+            branch_index, actual_observation = matched_branch(candidates, real_output)
+            if branch_index is None:
+                cancel_ms = await cancel_and_drain(list(continuation_tasks.values()))
+                return await corrected(
+                    real_output, tool_latency_ms, actual_observation,
+                    prediction_ms=prediction_ms, continuation_ms=None,
+                    cancel_ms=cancel_ms,
+                )
+
+            losers = [
+                task for index, task in continuation_tasks.items()
+                if index != branch_index
+            ]
+            cancel_ms = await cancel_and_drain(losers)
+            selected = continuation_tasks[branch_index]
+            if selected.cancelled() or (selected.done() and selected.exception() is not None):
+                return await corrected(
+                    real_output, tool_latency_ms, actual_observation,
+                    prediction_ms=prediction_ms, continuation_ms=None,
+                    cancel_ms=cancel_ms,
+                )
+            try:
+                thought, continuation_ms = await selected
+            except Exception:
+                return await corrected(
+                    real_output, tool_latency_ms, actual_observation,
+                    prediction_ms=prediction_ms, continuation_ms=None,
+                    cancel_ms=cancel_ms,
+                )
+
+            candidate = candidates[branch_index]
             committed = self._with_tool_result(
                 snapshot, call, candidate.normalized_observation
             )
-            committed.append({"role": "assistant", "content": self._content(candidate.thought)})
-            self.memory.commit(transaction)
+            committed.append({"role": "assistant", "content": self._content(thought)})
+            commit_transaction()
             return _SpeculationOutcome(
-                committed, True, tool_latency_ms, prediction_ms, continuation_ms, None
+                committed, True, tool_latency_ms, prediction_ms,
+                continuation_ms, None, cancel_ms, len(candidates),
             )
+        except asyncio.CancelledError:
+            await asyncio.gather(
+                cancel_and_drain([real_task, prediction_task, *continuation_tasks.values()]),
+                return_exceptions=True,
+            )
+            if not transaction_finalized:
+                self.memory.rollback(transaction)
+                transaction_finalized = True
+            raise
+        except BaseException:
+            await asyncio.gather(
+                cancel_and_drain([real_task, prediction_task, *continuation_tasks.values()]),
+                return_exceptions=True,
+            )
+            if not transaction_finalized:
+                self.memory.rollback(transaction)
+                transaction_finalized = True
+            raise
 
-        rollback_started = time.perf_counter()
-        rollback = self.memory.rollback(transaction)
-        corrected = self._with_tool_result(rollback, call, actual_observation)
-        corrected_thought = await self.target_llm(deepcopy(corrected))
-        corrected.append({"role": "assistant", "content": self._content(corrected_thought)})
-        rollback_ms = (time.perf_counter() - rollback_started) * 1000
-        return _SpeculationOutcome(
-            corrected, False, tool_latency_ms, prediction_ms, continuation_ms, rollback_ms
-        )
+    async def _predict_candidates(
+        self,
+        call: ToolCall,
+        snapshot: History,
+        top_k: int,
+        *,
+        precomputed_predictions: Sequence[OutcomePrediction] | None = None,
+    ) -> tuple[list[_SpeculativeCandidate], float]:
+        started = time.perf_counter()
+        if precomputed_predictions is not None:
+            predictions = list(precomputed_predictions[:top_k])
+        else:
+            multi_predict = getattr(self.world_model, "predict_outcomes", None)
+            if top_k > 1 and callable(multi_predict):
+                predictions = await multi_predict(call, deepcopy(snapshot), top_k)
+            else:
+                output = await self.world_model(call, deepcopy(snapshot))
+                predictions = [OutcomePrediction(output, 1.0)]
+        if not isinstance(predictions, (list, tuple)):
+            raise TypeError("predict_outcomes must return a list or tuple")
+        if len(predictions) > top_k:
+            raise ValueError("predict_outcomes returned more than the configured branch limit")
+        total_probability = 0.0
+        candidates: list[_SpeculativeCandidate] = []
+        seen_observations: dict[str, int] = {}
+        for prediction in predictions:
+            if not isinstance(prediction, OutcomePrediction):
+                raise TypeError("each outcome must be an OutcomePrediction")
+            if type(prediction.probability) not in (int, float):
+                raise TypeError("outcome probability must be a real number")
+            probability = float(prediction.probability)
+            if not 0 <= probability <= 1 or not math.isfinite(probability):
+                raise ValueError("outcome probability must be finite and in [0, 1]")
+            total_probability += probability
+            if total_probability > 1 + 1e-9:
+                raise ValueError("outcome probabilities must sum to at most one")
+            abstract_state: AbstractToolState | None = None
+            normalized = prediction.output
+            if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+                abstract_state, normalized = self._abstract_observation(prediction.output)
+            if normalized in seen_observations:
+                existing_index = seen_observations[normalized]
+                existing = candidates[existing_index]
+                candidates[existing_index] = _SpeculativeCandidate(
+                    existing.raw_output,
+                    existing.normalized_observation,
+                    existing.abstract_state,
+                    existing.probability + probability,
+                )
+                continue
+            seen_observations[normalized] = len(candidates)
+            candidates.append(
+                _SpeculativeCandidate(
+                    prediction.output, normalized, abstract_state, probability
+                )
+            )
+        return candidates, (time.perf_counter() - started) * 1000
 
-    async def _speculative_continuation(
-        self, call: ToolCall, snapshot: History
-    ) -> _SpeculativeCandidate:
-        prediction_started = time.perf_counter()
-        predicted_output = await self.world_model(call, deepcopy(snapshot))
-        if not isinstance(predicted_output, str):
-            raise TypeError("world model must return a string")
-        prediction_ms = (time.perf_counter() - prediction_started) * 1000
-        abstract_state: AbstractToolState | None = None
-        normalized = predicted_output
-        if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
-            abstract_state, normalized = self._abstract_observation(predicted_output)
-        speculative_history = self._with_tool_result(snapshot, call, normalized)
-        continuation_started = time.perf_counter()
+    async def _continue_candidate(
+        self, snapshot: History, call: ToolCall, normalized_output: str
+    ) -> tuple[Mapping[str, Any], float]:
+        speculative_history = self._with_tool_result(snapshot, call, normalized_output)
+        started = time.perf_counter()
         thought = await self.target_llm(deepcopy(speculative_history))
-        continuation_ms = (time.perf_counter() - continuation_started) * 1000
-        return _SpeculativeCandidate(
-            predicted_output, normalized, abstract_state, thought, prediction_ms, continuation_ms
-        )
+        return thought, (time.perf_counter() - started) * 1000
 
     def _abstract_observation(self, output: str) -> tuple[AbstractToolState, str]:
         assert self.abstract_state_extractor is not None

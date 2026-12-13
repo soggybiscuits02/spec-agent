@@ -6,30 +6,35 @@ vLLM servers. The provider remains optional; install ``spec-agent[openai]``.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
+import time
 from typing import Any, Mapping
 
 from spec_agent.core.engine import History, ToolCall
+from spec_agent.core.prediction import OutcomePrediction
+
+
+def _field(obj: Any, key: str) -> Any:
+    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
 
 def _usage_snapshot(response: Any, model: str) -> dict[str, Any] | None:
     """Extract optional provider token/cache counters without assuming support."""
-    usage = getattr(response, "usage", None)
+    usage = _field(response, "usage")
     if usage is None:
         return None
 
-    def value(obj: Any, key: str) -> Any:
-        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
-
     result: dict[str, Any] = {"model": model}
     for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        count = value(usage, field)
+        count = _field(usage, field)
         if count is not None:
             result[field] = count
-    details = value(usage, "prompt_tokens_details")
-    cached = value(details, "cached_tokens") if details is not None else None
+    details = _field(usage, "prompt_tokens_details")
+    cached = _field(details, "cached_tokens") if details is not None else None
     if cached is None:
-        cached = value(usage, "cached_tokens")
+        cached = _field(usage, "cached_tokens")
     if cached is not None:
         result["cached_prompt_tokens"] = cached
     return result
@@ -39,21 +44,44 @@ class OpenAICompatibleTarget:
     """Translate the runtime's compact transcript into chat completions.
 
     Tool calls are requested through the standard function-calling interface.
-    Assistant continuation text is returned as ``{"content": ...}``.
+    With ``streaming=True`` the adapter accumulates SSE deltas, records TTFT and
+    emitted chunk counts, and closes the stream in ``finally`` on cancellation.
+    Tool-call JSON is buffered and validated only after stream completion; this
+    adapter does not dispatch partial arguments. Provider-side abort and token
+    billing remain endpoint-specific.
     """
 
-    def __init__(self, client: Any, model: str, *, temperature: float = 0.0) -> None:
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        *,
+        temperature: float = 0.0,
+        streaming: bool = False,
+        include_stream_usage: bool = False,
+        max_stream_tool_argument_chars: int = 128_000,
+        max_stream_content_chars: int = 4_000_000,
+        max_stream_chunks: int = 100_000,
+    ) -> None:
         self.client = client
         self.model = model
         self.temperature = temperature
+        if min(max_stream_tool_argument_chars, max_stream_content_chars, max_stream_chunks) < 1:
+            raise ValueError("stream size and chunk limits must be positive")
+        self.streaming = streaming
+        self.include_stream_usage = include_stream_usage
+        self.max_stream_tool_argument_chars = max_stream_tool_argument_chars
+        self.max_stream_content_chars = max_stream_content_chars
+        self.max_stream_chunks = max_stream_chunks
         self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, history: History) -> Mapping[str, Any]:
-        messages = self._messages(history)
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=[{
+        request_started = time.perf_counter()
+        phase = "continuation" if history and history[-1].get("role") == "tool" else "tool_call"
+        request: dict[str, Any] = {
+            "model": self.model,
+            "messages": self._messages(history),
+            "tools": [{
                 "type": "function",
                 "function": {
                     "name": "agent_tool",
@@ -68,13 +96,118 @@ class OpenAICompatibleTarget:
                     },
                 },
             }],
-            tool_choice="none" if history and history[-1].get("role") == "tool" else "required",
-            temperature=self.temperature,
-        )
-        usage = _usage_snapshot(response, self.model)
-        if usage is not None:
-            self.usage_records.append(usage)
-        message = response.choices[0].message
+            "tool_choice": "none" if phase == "continuation" else "required",
+            "temperature": self.temperature,
+        }
+        if self.streaming:
+            return await self._stream_completion(request, phase, request_started)
+
+        response = await self.client.chat.completions.create(**request)
+        usage = _usage_snapshot(response, self.model) or {"model": self.model}
+        usage.update({
+            "request_latency_ms": (time.perf_counter() - request_started) * 1000,
+            "phase": phase,
+            "streaming": False,
+        })
+        self.usage_records.append(usage)
+        return self._parse_message(response.choices[0].message)
+
+    async def _stream_completion(
+        self, request: dict[str, Any], phase: str, request_started: float
+    ) -> Mapping[str, Any]:
+        stream_request = {**request, "stream": True}
+        if self.include_stream_usage:
+            stream_request["stream_options"] = {"include_usage": True}
+        stream = await self.client.chat.completions.create(**stream_request)
+        record: dict[str, Any] = {
+            "model": self.model,
+            "phase": phase,
+            "streaming": True,
+            "chunks_received": 0,
+            "chunks_with_output": 0,
+            "emitted_chunks_before_cancel": 0,
+            "ttft_ms": None,
+            "cancelled": False,
+            "provider_usage_received": False,
+            "stream_close_completed": False,
+        }
+        content_parts: list[str] = []
+        content_characters = 0
+        tool_fragments: dict[int, dict[str, str]] = {}
+        try:
+            async for chunk in stream:
+                record["chunks_received"] += 1
+                if record["chunks_received"] > self.max_stream_chunks:
+                    raise ValueError("stream exceeded max_stream_chunks")
+                usage = _usage_snapshot(chunk, self.model)
+                if usage is not None:
+                    record.update(usage)
+                    record["provider_usage_received"] = True
+                choices = _field(chunk, "choices") or []
+                for choice in choices:
+                    delta = _field(choice, "delta")
+                    if delta is None:
+                        continue
+                    output_seen = False
+                    text = _field(delta, "content")
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        content_characters += len(text)
+                        if content_characters > self.max_stream_content_chars:
+                            raise ValueError("stream exceeded max_stream_content_chars")
+                        output_seen = True
+                    fragments = _field(delta, "tool_calls") or []
+                    for fragment in fragments:
+                        index = _field(fragment, "index")
+                        if not isinstance(index, int):
+                            index = 0
+                        state = tool_fragments.setdefault(index, {"name": "", "arguments": ""})
+                        function = _field(fragment, "function")
+                        name = _field(function, "name") if function is not None else None
+                        arguments = _field(function, "arguments") if function is not None else None
+                        if isinstance(name, str):
+                            state["name"] += name
+                        if isinstance(arguments, str):
+                            state["arguments"] += arguments
+                            if len(state["arguments"]) > self.max_stream_tool_argument_chars:
+                                raise ValueError("stream exceeded max_stream_tool_argument_chars")
+                        output_seen = output_seen or bool(name or arguments)
+                    if output_seen:
+                        record["chunks_with_output"] += 1
+                        record["emitted_chunks_before_cancel"] += 1
+                        if record["ttft_ms"] is None:
+                            record["ttft_ms"] = (time.perf_counter() - request_started) * 1000
+        except asyncio.CancelledError:
+            record["cancelled"] = True
+            raise
+        finally:
+            record["request_latency_ms"] = (time.perf_counter() - request_started) * 1000
+            closer = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+            if callable(closer):
+                try:
+                    close_result = closer()
+                    if inspect.isawaitable(close_result):
+                        await close_result
+                    record["stream_close_completed"] = True
+                except Exception as exc:
+                    record["stream_close_error"] = f"{type(exc).__name__}: {exc}"
+            self.usage_records.append(record)
+
+        if tool_fragments:
+            if len(tool_fragments) != 1:
+                raise ValueError("stream returned multiple tool calls; exactly one is supported")
+            function_call = next(iter(tool_fragments.values()))
+            if function_call["name"] and function_call["name"] != "agent_tool":
+                raise ValueError("stream returned an unregistered function name")
+            try:
+                payload = json.loads(function_call["arguments"])
+                return {"tool": payload["name"], "args": payload.get("arguments", {})}
+            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise ValueError("model returned an invalid streamed agent_tool payload") from exc
+        return {"content": "".join(content_parts)}
+
+    @staticmethod
+    def _parse_message(message: Any) -> Mapping[str, Any]:
         calls = getattr(message, "tool_calls", None)
         if calls:
             try:
@@ -152,6 +285,7 @@ class OpenAICompatibleWorldModel:
             "arguments": tool_call.arguments,
             "history": history,
         }
+        request_started = time.perf_counter()
         response = await self.client.chat.completions.create(
             model=self.model,
             messages=[
@@ -168,10 +302,69 @@ class OpenAICompatibleWorldModel:
             ],
             temperature=self.temperature,
         )
-        usage = _usage_snapshot(response, self.model)
-        if usage is not None:
-            self.usage_records.append(usage)
+        usage = _usage_snapshot(response, self.model) or {"model": self.model}
+        usage["request_latency_ms"] = (time.perf_counter() - request_started) * 1000
+        usage["phase"] = "prediction"
+        self.usage_records.append(usage)
         content = response.choices[0].message.content
         if not isinstance(content, str):
             raise ValueError("world model returned no text prediction")
         return content
+
+    async def predict_outcomes(
+        self, tool_call: ToolCall, history: History, top_k: int
+    ) -> list[OutcomePrediction]:
+        """Ask the model for a bounded JSON outcome tree.
+
+        Model-reported probabilities are uncalibrated suggestions. The engine
+        verifies every branch against the real output and corrects if none
+        match; callers should benchmark inference amplification before using
+        ``top_k > 1``.
+        """
+        if top_k < 1:
+            raise ValueError("top_k must be at least 1")
+        request = {
+            "tool": tool_call.name,
+            "arguments": tool_call.arguments,
+            "history": history,
+            "maximum_outcomes": top_k,
+        }
+        request_started = time.perf_counter()
+        response = await self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Predict up to the requested number of plausible exact text outputs for "
+                        "the tool. Do not execute it and do not invent facts. Return only a JSON "
+                        "object with an 'outcomes' array; each entry has string 'output' and "
+                        "numeric 'probability' between zero and one. The listed probabilities "
+                        "must sum to at most one; leave residual probability for unknown outcomes. "
+                        "Use an empty array when uncertain. These probabilities are estimates, "
+                        "not guarantees."
+                    ),
+                },
+                {"role": "user", "content": json.dumps(request, ensure_ascii=False)},
+            ],
+            temperature=self.temperature,
+        )
+        usage = _usage_snapshot(response, self.model) or {"model": self.model}
+        usage["request_latency_ms"] = (time.perf_counter() - request_started) * 1000
+        usage["phase"] = "prediction_tree"
+        self.usage_records.append(usage)
+        content = response.choices[0].message.content
+        if not isinstance(content, str):
+            raise ValueError("world model returned no outcome tree")
+        try:
+            payload = json.loads(content)
+            raw_outcomes = payload["outcomes"]
+            if not isinstance(raw_outcomes, list) or len(raw_outcomes) > top_k:
+                raise ValueError
+            outcomes = [
+                OutcomePrediction(item["output"], item["probability"])
+                for item in raw_outcomes
+            ]
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("world model returned an invalid outcome tree") from exc
+        return outcomes

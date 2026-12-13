@@ -1,0 +1,62 @@
+# Production roadmap: from prototype toward v5
+
+**Status:** engineering roadmap, not a release declaration. The repository remains `0.1.0` and a research prototype. A version number does not confer production readiness; each phase needs its own compatibility and deployment gate.
+
+## Implemented in this increment (still experimental)
+
+- Preemptive local cancellation: start the real tool and prediction concurrently, launch candidate continuations only after predictions exist, compare as soon as the real result is available, cancel losers before correction, and expose cancellation-request latency.
+- Bounded outcome trees: a predictor may implement `predict_outcomes(call, history, top_k)` and return `OutcomePrediction` values. The engine deduplicates identical target observations, concurrently continues at most the configured candidates, retains a matching branch, and corrects if no candidate matches. The OpenAI-compatible adapter can request a JSON outcome list for K>1, but the model-reported probabilities are uncalibrated. `choose_branch_width` enumerates point-estimated K objectives for Bayesian posteriors when caller-provided compute-unit estimates are supplied; otherwise adaptive width is capped at K=1.
+- Online categorical baseline: `BayesianOutcomeModel` observes actual outputs, uses a Dirichlet posterior over observed outputs plus an unknown category, and abstains on a cold/unsafe context. `WorkspaceFingerprint` hashes caller-declared files and evicts the previous contextual support when those files change.
+- Live pipeline harness: `benchmarks/benchmark_pipeline.py` exercises real model endpoints and real repository tools in sequential, speculative, and adaptive modes. It includes branch and cancellation telemetry and has no artificial sleeps. It has **not** been run here because no endpoint/model credentials are configured.
+- Formal timing model updated to reject the claim that preemptive misses can never be slower than sequential execution.
+
+These are API and algorithm increments—not a mathematical breakthrough or a validated production system. Unit-test fakes establish control-flow behavior only, not performance.
+
+## v1: execution correctness and cancellation semantics
+
+Before adopting in a service:
+
+1. Test actual client disconnect/stream abort behavior against each supported provider; measure both local cancellation latency and server-side generation/token accounting. Do not equate `Task.cancel()` with remote cancellation.
+2. Add structured per-request traces, deadlines, cancellation-safe cleanup, bounded concurrency, error taxonomy, and shutdown semantics.
+3. Run the real pipeline on representative tool/model tasks with enough repetitions for paired confidence intervals, p50/p95/p99, miss-conditioned latency, tokens/cost, and task-quality comparisons. Keep a sequential baseline and report all misses.
+4. Stress tests should include predictor errors, tool timeouts, model timeouts, caller cancellation, simultaneous completion races, and process shutdown.
+
+**Exit gate:** correctness under fault injection; no leaked tasks; provider cancellation behavior documented per adapter; no performance claims until real, replicated measurements exist.
+
+## v2: multi-outcome inference
+
+The current tree is bounded by `max_speculative_branches`. The OpenAI-compatible adapter can request multiple outputs, but those probabilities are self-reported and uncalibrated. Production work must add calibrated candidate probabilities or explicit abstention, branch-level budgets, queue-aware admission, duplicate-state merging, correct residual probability accounting, and a cost/quality comparison against K=1. It must measure GPU/token amplification and cancel losers without assuming resource savings.
+
+**Exit gate:** measured reduction in end-to-end latency or a justified quality/cost tradeoff on uncertainty-heavy real tasks, with no assertion that every additional branch helps.
+
+## v3: mutation safety and isolation
+
+The runtime still executes a real tool once and only rolls back conversation history. It does not roll back filesystem/network/DB effects. Do not enable speculative follow-up mutations in a shared workspace. Build a separate, capability-limited executor with isolated per-run workspaces, read/write/network policies, resource quotas, process-tree kill, audit logs, and explicit commit/discard semantics. Prefer disposable container/worktree isolation initially; Git worktree snapshots are not by themselves an atomic rollback for external state or concurrent writers. OverlayFS/CoW behavior is platform-specific and must be tested, not advertised as O(1) or <2 ms by assumption.
+
+**Exit gate:** adversarial escape tests, crash recovery, concurrent writer tests, and documented limitations for non-filesystem side effects.
+
+## v4: streaming and inference-runtime integration
+
+The target adapter now has opt-in SSE streaming, explicit stream closure on cancellation, TTFT/chunk telemetry, and a local loopback test that verifies the test server sees disconnect. Provider behavior is not established by that local transport test. The adapter still buffers complete tool-call arguments and dispatches no tool before the message is complete; the world-model request/response path remains non-streaming. Further work needs provider-specific parser contracts, schema/size limits, backpressure, cancellation acknowledgement/accounting, and compatibility tests. Any early dispatch must wait for syntactically complete, authorized arguments and be measured against complete-message parsing.
+
+Native vLLM/SGLang/llama.cpp integrations require version-pinned APIs, cache ownership/isolation, branch lifecycle, eviction behavior, and provider-side metrics. Prefix-cache counters are not KV rollback. Do not promise pointer-reset complexity until an engine API and implementation have been verified.
+
+**Exit gate:** provider compatibility matrix and integration tests against supported engine versions; correct behavior when cache reuse or cancellation is unavailable.
+
+## v5: service/proxy and online model
+
+A transparent OpenAI/MCP proxy is a distinct security product, not a thin wrapper around the current engine. It needs authentication, TLS/deployment guidance, tenant isolation, rate/cost limits, request/response redaction, tool authorization, audit retention policy, SSRF protections, protocol conformance, observability, and fail-open/fail-closed controls. Do not claim compatibility with LangGraph/OpenHands/Claude Code/Cursor without their explicit integration and permission model.
+
+The Bayesian model can now opt into atomic, private-mode JSON persistence and a Git-visible workspace digest. It is neither a general hierarchical world model nor an automatically calibrated predictor. Production work still needs stronger privacy/retention controls, live multi-process synchronization semantics, complete dependency discovery (Git ignores environment/external state), drift handling, minimum evidence thresholds, calibration and abstention, resource-aware selection, and benchmarked comparisons to exact replay and small models.
+
+**Exit gate:** security review, protocol certification, production SLOs, load/failure tests, privacy review, cost controls, and externally reproducible real-agent benchmark results.
+
+## Mathematical claims: what can and cannot be claimed
+
+The valid conditional statement is that, if two candidate observations map to the same deterministic canonical target input under equal prompt/model configuration, then a deterministic target produces the same continuation (or the same distribution for a stochastic target). This says nothing by itself about whether the abstraction preserves task-relevant information.
+
+Preemptive cancellation can remove local waiting for a doomed continuation after a mismatch is available. A miss still waits for prediction if the tool finishes first, incurs verification/orchestration costs, and may not stop remote provider work. Therefore it is false without additional assumptions that miss latency is always bounded by sequential latency plus roughly one millisecond. Multi-branch prediction changes hit probability and resource cost; it does not establish that every realized result appears in the selected tree. A Bayesian posterior is a model conditional on its support and assumptions, not a frequentist guarantee or a theorem about agent quality.
+
+## Version policy
+
+Keep the package version at `0.1.0` until the public API and runtime semantics stabilize. Release `1.0.0` only after the v1 correctness gates and documented compatibility contract are satisfied. `5.0.0` should denote a service-level API with security, deployment, compatibility, and benchmark evidence—not merely the existence of an experimental tree predictor.
