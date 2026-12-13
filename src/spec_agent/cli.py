@@ -11,14 +11,25 @@ import sys
 from collections.abc import Sequence
 
 from spec_agent.proxy import OpenAIChatCompletionsProxy
+from spec_agent.mcp import run_mcp_wrap
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="spec-agent")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve = subparsers.add_parser("serve", help="run the loopback Chat Completions/Messages proxy")
+    serve = subparsers.add_parser("serve", help="run the loopback OpenAI/Anthropic HTTP proxy")
     _add_proxy_options(serve)
+
+    mcp = subparsers.add_parser(
+        "mcp-wrap", help="transparently relay an MCP stdio server and learn completed tool calls"
+    )
+    mcp.add_argument("--workspace", default=".", help="workspace root used for context fingerprinting")
+    mcp.add_argument("--state-file", default=None, help="private Bayesian state file (workspace-isolated default if omitted)")
+    mcp.add_argument("--max-message-bytes", type=int, default=16 * 1024 * 1024)
+    mcp.add_argument("--max-pending-calls", type=int, default=2048)
+    mcp.add_argument("--summary", action="store_true", help="emit aggregate MCP telemetry to stderr")
+    mcp.add_argument("command_args", nargs=argparse.REMAINDER, help="MCP server command after --")
 
     wrap = subparsers.add_parser(
         "wrap", help="run a child command with its selected API Base URL pointed at the proxy"
@@ -28,6 +39,10 @@ def _parser() -> argparse.ArgumentParser:
     wrap.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     wrap.add_argument("--max-concurrent-requests", type=int, default=32)
     wrap.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
+    wrap.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
+    wrap.add_argument("--max-parallel-tools", type=int, default=4)
+    wrap.add_argument("--workspace", default=None, help="optional workspace root for shared persistent prediction state")
+    wrap.add_argument("--bayesian-state-file", default=None, help="persistent predictor state path; requires --workspace")
     wrap.add_argument("--protocol", choices=("openai", "anthropic", "auto"), default="openai")
     wrap.add_argument("--base-url-env", default=None, help="override the protocol's default Base URL environment variable")
     wrap.add_argument("--summary", action="store_true", help="print aggregate proxy telemetry to stderr on exit")
@@ -42,6 +57,10 @@ def _add_proxy_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-concurrent-requests", type=int, default=32)
     parser.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
+    parser.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
+    parser.add_argument("--max-parallel-tools", type=int, default=4)
+    parser.add_argument("--workspace", default=None, help="optional workspace root for shared persistent prediction state")
+    parser.add_argument("--bayesian-state-file", default=None, help="persistent predictor state path; requires --workspace")
 
 
 def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIChatCompletionsProxy:
@@ -59,6 +78,10 @@ def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIC
         max_concurrent_requests=args.max_concurrent_requests,
         prefetch_ttl_ms=getattr(args, "prefetch_ttl_ms", 10_000),
         enabled_protocols=enabled_protocols,
+        parallel_safe_tools=set(getattr(args, "parallel_safe_tool", [])),
+        max_parallel_tools=getattr(args, "max_parallel_tools", 4),
+        workspace_root=getattr(args, "workspace", None),
+        bayesian_state_file=getattr(args, "bayesian_state_file", None),
     )
 
 
@@ -79,6 +102,22 @@ async def _serve(args: argparse.Namespace) -> int:
     finally:
         await proxy.close()
     return 0
+
+
+async def _mcp_wrap(args: argparse.Namespace) -> int:
+    command = list(args.command_args)
+    if command and command[0] == "--":
+        command.pop(0)
+    if not command:
+        raise ValueError("mcp-wrap requires a server command after --")
+    return await run_mcp_wrap(
+        command,
+        workspace_root=args.workspace,
+        state_file=args.state_file,
+        max_message_bytes=args.max_message_bytes,
+        max_pending_calls=args.max_pending_calls,
+        summary=args.summary,
+    )
 
 
 async def _wrap(args: argparse.Namespace) -> int:
@@ -138,6 +177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "serve":
             return asyncio.run(_serve(args))
+        if args.command == "mcp-wrap":
+            return asyncio.run(_mcp_wrap(args))
         if args.command == "wrap":
             return asyncio.run(_wrap(args))
     except KeyboardInterrupt:

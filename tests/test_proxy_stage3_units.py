@@ -71,7 +71,7 @@ def test_session_rewrite_requires_auth_prefix_protocol_and_tool_call_id():
     assert proxy.coordinator.rewrite_session_history(request, AUTH, OPENAI_FORMAT) == 1
 
 
-def test_anthropic_nonstream_observer_accepts_one_tool_use_and_rejects_parallel_calls():
+def test_anthropic_nonstream_observer_accepts_single_and_parallel_tool_uses():
     observer = AnthropicMessagesResponseObserver(stream_requested=False)
     response = {
         "type": "message", "role": "assistant", "model": "test",
@@ -88,7 +88,9 @@ def test_anthropic_nonstream_observer_accepts_one_tool_use_and_rejects_parallel_
     response["content"].append({"type": "tool_use", "id": "tool-2", "name": "other", "input": {}})
     parallel = AnthropicMessagesResponseObserver(stream_requested=False)
     parallel.feed(json.dumps(response).encode())
-    assert parallel.finish("application/json") is None
+    batch = parallel.finish("application/json")
+    assert batch is not None
+    assert batch.tool_call_ids == ("tool-1", "tool-2")
 
 
 def test_anthropic_observer_rejects_unknown_or_incomplete_sse_shapes():

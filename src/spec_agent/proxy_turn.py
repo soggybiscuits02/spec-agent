@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass
@@ -55,45 +56,54 @@ class ContextualToolCall:
 
 @dataclass(frozen=True)
 class ObservedToolTurn:
-    assistant_message: dict[str, Any]
+    assistant_message: Any
     tool_call_id: str
     call: ContextualToolCall
 
 
-def _tool_turn_from_message(message: Any) -> ObservedToolTurn | None:
+@dataclass(frozen=True)
+class ObservedToolBatch:
+    assistant_message: Any
+    tool_call_ids: tuple[str, ...]
+    calls: tuple[ContextualToolCall, ...]
+
+
+def _tool_turn_from_message(message: Any) -> ObservedToolTurn | ObservedToolBatch | None:
     if not isinstance(message, dict) or message.get("role") != "assistant":
         return None
-    calls = message.get("tool_calls")
-    if not isinstance(calls, list) or len(calls) != 1:
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list) or not 1 <= len(raw_calls) <= 16:
         return None
-    tool_call = calls[0]
-    if not isinstance(tool_call, dict):
-        return None
-    call_id = tool_call.get("id")
-    function = tool_call.get("function")
-    if (
-        not isinstance(call_id, str)
-        or not call_id
-        or not isinstance(function, dict)
-        or not isinstance(function.get("name"), str)
-        or not function["name"]
-    ):
-        return None
-    raw_arguments = function.get("arguments")
-    if isinstance(raw_arguments, str):
-        try:
-            arguments = strict_json_loads(raw_arguments)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    tool_ids: list[str] = []
+    calls: list[ContextualToolCall] = []
+    for tool_call in raw_calls:
+        if not isinstance(tool_call, dict):
             return None
-    else:
-        arguments = raw_arguments
-    if not isinstance(arguments, dict):
+        call_id = tool_call.get("id")
+        function = tool_call.get("function")
+        if (
+            not isinstance(call_id, str) or not call_id
+            or not isinstance(function, dict)
+            or not isinstance(function.get("name"), str) or not function["name"]
+        ):
+            return None
+        raw_arguments = function.get("arguments")
+        if isinstance(raw_arguments, str):
+            try:
+                arguments = strict_json_loads(raw_arguments)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None
+        else:
+            arguments = raw_arguments
+        if not isinstance(arguments, dict):
+            return None
+        tool_ids.append(call_id)
+        calls.append(ContextualToolCall(function["name"], arguments, None))
+    if len(set(tool_ids)) != len(tool_ids):
         return None
-    return ObservedToolTurn(
-        assistant_message=message,
-        tool_call_id=call_id,
-        call=ContextualToolCall(function["name"], arguments, None),
-    )
+    if len(calls) == 1:
+        return ObservedToolTurn(message, tool_ids[0], calls[0])
+    return ObservedToolBatch(message, tuple(tool_ids), tuple(calls))
 
 
 class ChatCompletionResponseObserver:
@@ -114,7 +124,7 @@ class ChatCompletionResponseObserver:
             return
         self._body.extend(payload)
 
-    def finish(self, content_type: str) -> ObservedToolTurn | None:
+    def finish(self, content_type: str) -> ObservedToolTurn | ObservedToolBatch | None:
         if self._overflow:
             return None
         if self.stream_requested:
@@ -135,7 +145,7 @@ class ChatCompletionResponseObserver:
             return None
         return _tool_turn_from_message(choice.get("message"))
 
-    def _parse_sse(self, body: bytes) -> ObservedToolTurn | None:
+    def _parse_sse(self, body: bytes) -> ObservedToolTurn | ObservedToolBatch | None:
         try:
             text = body.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
@@ -213,30 +223,159 @@ class ChatCompletionResponseObserver:
                             part = function.get(key)
                             if isinstance(part, str):
                                 record[key] += part
-        if unsupported or not saw_done or finish_reason != "tool_calls" or len(calls) != 1:
+        if unsupported or not saw_done or finish_reason != "tool_calls" or not 1 <= len(calls) <= 16:
             return None
-        index, item = next(iter(calls.items()))
-        if item["type"] not in {"", "function"} or not item["id"] or not item["name"]:
-            return None
-        try:
-            arguments = strict_json_loads(item["arguments"])
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return None
-        if not isinstance(arguments, dict):
-            return None
-        assistant_message = {
-            "role": "assistant",
-            "content": "".join(content) if content_seen else None,
-            "tool_calls": [{
+        tool_calls: list[dict[str, Any]] = []
+        for index in sorted(calls):
+            item = calls[index]
+            if item["type"] not in {"", "function"} or not item["id"] or not item["name"]:
+                return None
+            try:
+                arguments = strict_json_loads(item["arguments"])
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None
+            if not isinstance(arguments, dict):
+                return None
+            tool_calls.append({
                 "id": item["id"],
                 "type": "function",
                 "function": {"name": item["name"], "arguments": item["arguments"]},
-            }],
+            })
+        assistant_message = {
+            "role": "assistant",
+            "content": "".join(content) if content_seen else None,
+            "tool_calls": tool_calls,
         }
         return _tool_turn_from_message(assistant_message)
 
 
-def _anthropic_tool_turn_from_message(message: Any) -> ObservedToolTurn | None:
+def _responses_tool_turn(response: Any) -> ObservedToolTurn | ObservedToolBatch | None:
+    if not isinstance(response, dict) or response.get("status") not in {None, "completed"}:
+        return None
+    output = response.get("output")
+    if not isinstance(output, list) or not output or any(not isinstance(item, dict) for item in output):
+        return None
+    calls: list[ContextualToolCall] = []
+    call_ids: list[str] = []
+    for item in output:
+        if item.get("type") != "function_call":
+            continue
+        call_id = item.get("call_id")
+        name = item.get("name")
+        raw_arguments = item.get("arguments")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+            return None
+        if isinstance(raw_arguments, str):
+            try:
+                arguments = strict_json_loads(raw_arguments)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None
+        else:
+            arguments = raw_arguments
+        if not isinstance(arguments, dict):
+            return None
+        call_ids.append(call_id)
+        calls.append(ContextualToolCall(name, arguments, None))
+    if not calls or len(set(call_ids)) != len(call_ids):
+        return None
+    # Preserve the complete response output sequence: clients may need to echo
+    # reasoning or message items alongside function calls in stateless input.
+    assistant_items = copy.deepcopy(output)
+    if len(calls) == 1:
+        return ObservedToolTurn(assistant_items, call_ids[0], calls[0])
+    return ObservedToolBatch(assistant_items, tuple(call_ids), tuple(calls))
+
+
+class ResponsesAPIResponseObserver:
+    """Bounded observer for completed OpenAI Responses JSON and SSE replies."""
+
+    def __init__(self, *, stream_requested: bool, max_observed_bytes: int = 256 * 1024) -> None:
+        self.stream_requested = stream_requested
+        self.max_observed_bytes = max_observed_bytes
+        self._body = bytearray()
+        self._overflow = False
+
+    def feed(self, payload: bytes) -> None:
+        if self._overflow:
+            return
+        if len(self._body) + len(payload) > self.max_observed_bytes:
+            self._overflow = True
+            self._body.clear()
+            return
+        self._body.extend(payload)
+
+    def finish(self, content_type: str) -> ObservedToolTurn | ObservedToolBatch | None:
+        if self._overflow:
+            return None
+        if self.stream_requested:
+            if "text/event-stream" not in content_type.lower():
+                return None
+            return self._parse_sse(bytes(self._body))
+        if "json" not in content_type.lower():
+            return None
+        try:
+            response = strict_json_loads(bytes(self._body))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+        return _responses_tool_turn(response)
+
+    def _parse_sse(self, body: bytes) -> ObservedToolTurn | ObservedToolBatch | None:
+        try:
+            text = body.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        completed: Any = None
+        completed_seen = False
+        output_items: dict[int, Any] = {}
+        for event in text.replace("\r\n", "\n").split("\n\n"):
+            event_name = ""
+            data_lines: list[str] = []
+            for line in event.split("\n"):
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+            if not data_lines:
+                continue
+            try:
+                payload = strict_json_loads("\n".join(data_lines))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None
+            if event_name == "response.output_item.done" or (
+                isinstance(payload, dict) and payload.get("type") == "response.output_item.done"
+            ):
+                if not isinstance(payload, dict):
+                    return None
+                index = payload.get("output_index")
+                item = payload.get("item")
+                if type(index) is not int or index < 0 or not isinstance(item, dict) or index in output_items:
+                    return None
+                output_items[index] = item
+            elif event_name == "response.completed" or (
+                isinstance(payload, dict) and payload.get("type") == "response.completed"
+            ):
+                if completed_seen or not isinstance(payload, dict):
+                    return None
+                completed = payload.get("response")
+                completed_seen = True
+            elif event_name in {"response.failed", "response.incomplete"} or (
+                isinstance(payload, dict)
+                and payload.get("type") in {"response.failed", "response.incomplete"}
+            ):
+                return None
+        if not completed_seen or not isinstance(completed, dict):
+            return None
+        if output_items:
+            ordered_items = [output_items[index] for index in sorted(output_items)]
+            response_output = completed.get("output")
+            if isinstance(response_output, list) and response_output != ordered_items:
+                return None
+            if not isinstance(response_output, list):
+                completed = {**completed, "output": ordered_items}
+        return _responses_tool_turn(completed)
+
+
+def _anthropic_tool_turn_from_message(message: Any) -> ObservedToolTurn | ObservedToolBatch | None:
     if not isinstance(message, dict) or message.get("role") != "assistant":
         return None
     content = message.get("content")
@@ -272,14 +411,19 @@ def _anthropic_tool_turn_from_message(message: Any) -> ObservedToolTurn | None:
             # valid protocol features but intentionally outside this adapter's
             # first exact-match slice.
             return None
-    if len(tool_blocks) != 1:
+    if not 1 <= len(tool_blocks) <= 16:
         return None
-    block = tool_blocks[0]
-    return ObservedToolTurn(
-        assistant_message={"role": "assistant", "content": normalized_blocks},
-        tool_call_id=block["id"],
-        call=ContextualToolCall(block["name"], block["input"], None),
+    tool_ids = tuple(block["id"] for block in tool_blocks)
+    if len(set(tool_ids)) != len(tool_ids):
+        return None
+    calls = tuple(
+        ContextualToolCall(block["name"], block["input"], None)
+        for block in tool_blocks
     )
+    assistant_message = {"role": "assistant", "content": normalized_blocks}
+    if len(calls) == 1:
+        return ObservedToolTurn(assistant_message, tool_ids[0], calls[0])
+    return ObservedToolBatch(assistant_message, tool_ids, calls)
 
 
 class AnthropicMessagesResponseObserver:
@@ -300,7 +444,7 @@ class AnthropicMessagesResponseObserver:
             return
         self._body.extend(payload)
 
-    def finish(self, content_type: str) -> ObservedToolTurn | None:
+    def finish(self, content_type: str) -> ObservedToolTurn | ObservedToolBatch | None:
         if self._overflow:
             return None
         if self.stream_requested:
@@ -317,7 +461,7 @@ class AnthropicMessagesResponseObserver:
             return None
         return _anthropic_tool_turn_from_message(response)
 
-    def _parse_sse(self, body: bytes) -> ObservedToolTurn | None:
+    def _parse_sse(self, body: bytes) -> ObservedToolTurn | ObservedToolBatch | None:
         try:
             text = body.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
