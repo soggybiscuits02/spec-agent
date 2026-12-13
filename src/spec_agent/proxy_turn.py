@@ -234,3 +234,204 @@ class ChatCompletionResponseObserver:
             }],
         }
         return _tool_turn_from_message(assistant_message)
+
+
+def _anthropic_tool_turn_from_message(message: Any) -> ObservedToolTurn | None:
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    content = message.get("content")
+    if not isinstance(content, list):
+        return None
+    tool_blocks: list[dict[str, Any]] = []
+    normalized_blocks: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            return None
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            if set(block) - {"type", "text"}:
+                return None
+            normalized_blocks.append({"type": "text", "text": block["text"]})
+        elif block.get("type") == "tool_use":
+            if set(block) - {"type", "id", "name", "input"}:
+                return None
+            if (
+                not isinstance(block.get("id"), str) or not block["id"]
+                or not isinstance(block.get("name"), str) or not block["name"]
+                or not isinstance(block.get("input"), dict)
+            ):
+                return None
+            tool_blocks.append(block)
+            normalized_blocks.append({
+                "type": "tool_use",
+                "id": block["id"],
+                "name": block["name"],
+                "input": block["input"],
+            })
+        else:
+            # Thinking, server tools, images, citations, and unknown blocks are
+            # valid protocol features but intentionally outside this adapter's
+            # first exact-match slice.
+            return None
+    if len(tool_blocks) != 1:
+        return None
+    block = tool_blocks[0]
+    return ObservedToolTurn(
+        assistant_message={"role": "assistant", "content": normalized_blocks},
+        tool_call_id=block["id"],
+        call=ContextualToolCall(block["name"], block["input"], None),
+    )
+
+
+class AnthropicMessagesResponseObserver:
+    """Bounded observer for Anthropic Messages JSON and SSE tool-use turns."""
+
+    def __init__(self, *, stream_requested: bool, max_observed_bytes: int = 256 * 1024) -> None:
+        self.stream_requested = stream_requested
+        self.max_observed_bytes = max_observed_bytes
+        self._body = bytearray()
+        self._overflow = False
+
+    def feed(self, payload: bytes) -> None:
+        if self._overflow:
+            return
+        if len(self._body) + len(payload) > self.max_observed_bytes:
+            self._overflow = True
+            self._body.clear()
+            return
+        self._body.extend(payload)
+
+    def finish(self, content_type: str) -> ObservedToolTurn | None:
+        if self._overflow:
+            return None
+        if self.stream_requested:
+            if "text/event-stream" not in content_type.lower():
+                return None
+            return self._parse_sse(bytes(self._body))
+        if "json" not in content_type.lower():
+            return None
+        try:
+            response = strict_json_loads(bytes(self._body))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+        if not isinstance(response, dict) or response.get("stop_reason") != "tool_use":
+            return None
+        return _anthropic_tool_turn_from_message(response)
+
+    def _parse_sse(self, body: bytes) -> ObservedToolTurn | None:
+        try:
+            text = body.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None
+        blocks: dict[int, dict[str, Any]] = {}
+        input_fragments: dict[int, list[str]] = {}
+        stop_reason: str | None = None
+        saw_message_start = False
+        saw_message_stop = False
+        unsupported = False
+        for event in text.replace("\r\n", "\n").split("\n\n"):
+            event_type: str | None = None
+            data_lines: list[str] = []
+            for line in event.split("\n"):
+                if line.startswith("event:"):
+                    event_type = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+            if not data_lines:
+                continue
+            try:
+                data = strict_json_loads("\n".join(data_lines))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                unsupported = True
+                continue
+            if not isinstance(data, dict):
+                unsupported = True
+                continue
+            if event_type == "ping":
+                continue
+            if event_type == "message_start":
+                message = data.get("message")
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    unsupported = True
+                else:
+                    saw_message_start = True
+            elif event_type == "content_block_start":
+                index = data.get("index")
+                block = data.get("content_block")
+                if type(index) is not int or index < 0 or index in blocks or not isinstance(block, dict):
+                    unsupported = True
+                    continue
+                kind = block.get("type")
+                if kind == "text" and isinstance(block.get("text"), str):
+                    if set(block) - {"type", "text"}:
+                        unsupported = True
+                    blocks[index] = {"type": "text", "text": block["text"]}
+                elif kind == "tool_use":
+                    if (
+                        set(block) - {"type", "id", "name", "input"}
+                        or not isinstance(block.get("id"), str)
+                        or not isinstance(block.get("name"), str)
+                        or not isinstance(block.get("input"), dict)
+                    ):
+                        unsupported = True
+                        continue
+                    blocks[index] = {
+                        "type": "tool_use",
+                        "id": block["id"],
+                        "name": block["name"],
+                        "input": block["input"],
+                    }
+                    input_fragments[index] = []
+                else:
+                    unsupported = True
+            elif event_type == "content_block_delta":
+                index = data.get("index")
+                delta = data.get("delta")
+                if type(index) is not int or index not in blocks or not isinstance(delta, dict):
+                    unsupported = True
+                    continue
+                if delta.get("type") == "text_delta" and blocks[index].get("type") == "text":
+                    if set(delta) != {"type", "text"} or not isinstance(delta.get("text"), str):
+                        unsupported = True
+                    else:
+                        blocks[index]["text"] += delta["text"]
+                elif delta.get("type") == "input_json_delta" and blocks[index].get("type") == "tool_use":
+                    if set(delta) != {"type", "partial_json"} or not isinstance(delta.get("partial_json"), str):
+                        unsupported = True
+                    else:
+                        input_fragments[index].append(delta["partial_json"])
+                else:
+                    unsupported = True
+            elif event_type == "content_block_stop":
+                index = data.get("index")
+                if type(index) is not int or index not in blocks:
+                    unsupported = True
+            elif event_type == "message_delta":
+                delta = data.get("delta")
+                if not isinstance(delta, dict):
+                    unsupported = True
+                else:
+                    stop_reason = delta.get("stop_reason")
+            elif event_type == "message_stop":
+                saw_message_stop = True
+            else:
+                unsupported = True
+
+        if (
+            unsupported or not saw_message_start or not saw_message_stop
+            or stop_reason != "tool_use" or not blocks
+            or sorted(blocks) != list(range(len(blocks)))
+        ):
+            return None
+        normalized: list[dict[str, Any]] = []
+        for index in range(len(blocks)):
+            block = blocks[index]
+            if block.get("type") == "tool_use" and input_fragments[index]:
+                try:
+                    tool_input = strict_json_loads("".join(input_fragments[index]))
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    return None
+                if not isinstance(tool_input, dict):
+                    return None
+                block["input"] = tool_input
+            normalized.append(block)
+        return _anthropic_tool_turn_from_message({"role": "assistant", "content": normalized})

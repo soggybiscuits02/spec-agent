@@ -78,7 +78,7 @@ await app.start()
 
 Send `POST /v1/step` JSON such as `{"history": [{"role":"user","content":"..."}], "mode":"adaptive"}`. The `mode` may be `adaptive`, `speculative`, or `sequential`. Step responses include updated history, elapsed time, verification, gate decision (adaptive mode), engine telemetry, and budget metrics when configured. Do not bind to a non-loopback interface without a separately reviewed network security layer.
 
-### OpenAI Chat Completions proxy (experimental turn-ahead)
+### OpenAI / Anthropic messages proxy (experimental turn-ahead)
 
 After installing the package, run:
 
@@ -89,15 +89,19 @@ export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
 my-existing-agent
 ```
 
-Or launch one compatible command with a temporary override:
+Launch a compatible command with a temporary override. For Anthropic Messages, for example:
 
 ```bash
-spec-agent wrap --upstream https://api.openai.com/v1 -- my-existing-agent --existing-args
+spec-agent wrap --protocol anthropic --upstream https://api.anthropic.com/v1 -- claude
+# Or set both base-URL variables for a client whose protocol is selected at runtime:
+spec-agent wrap --protocol auto --upstream https://provider.example/v1 -- my-agent
 ```
 
-The experimental proxy supports only `POST .../chat/completions` over HTTP/1.1 and binds to loopback. It streams ordinary upstream responses byte-for-byte (apart from hop-by-hop header handling) and rejects redirects with a `Location` header. It also passively observes strict, single-function-tool turns and may prefetch one continuation when it has a learned outcome, the caller requested streaming, and a completion-token cap is present. The proxy never executes tools. A candidate is used only after the following request matches the configured upstream path, request headers and envelope, exact assistant-message prefix, tool-call ID, and observed tool output. Output comparison uses the existing conservative pytest-output canonicalizer; it does not normalize conversation history. Unsupported shapes and mismatches go to the real upstream.
+The loopback HTTP/1.1 proxy supports only `POST /v1/chat/completions` (or `/chat/completions`) and `POST /v1/messages` (or `/messages`). It passively observes strict single-function-tool turns and may prefetch one continuation when an outcome is learned, streaming is requested, and a completion-token cap is present. It never executes tools. Candidate reuse requires the exact protocol/path, request envelope and headers, assistant-message prefix, tool-call ID, and observed output. A bounded LRU records accepted canonical outputs keyed by credential fingerprint, protocol, tool-call ID, and prefix; matching historical tool-result content is rewritten in future requests so the upstream sees the same canonical transcript used to produce the accepted continuation. This does not rewrite harness-local history or guarantee that any provider will preserve or reuse a KV cache.
 
-Speculation is process-local and bounded by pending-turn, concurrent-prefetch, response-buffer, and completion-token limits. Candidate errors or misses before response headers are committed fall back to the real upstream; after candidate bytes are sent, HTTP cannot transparently switch responses, so a later stream failure closes the client stream. Speculation can add provider inference/token usage, and closing a local stream does not prove the remote provider stopped generation or billing. No general speedup or named harness compatibility claim is established; the client must honor `OPENAI_BASE_URL` and expose its Chat Completions tool loop. Anthropic Messages and OpenAI Responses are unsupported. Keep the provider API key in the environment/configuration expected by the child; the proxy forwards it only to the explicitly configured upstream and does not log it. `wrap` only sets `OPENAI_BASE_URL`. See the [transparent-proxy plan](docs/TRANSPARENT_PROXY_PLAN.md) for the protocol roadmap and limitations.
+Output matching uses the existing conservative pytest canonicalizer, including recognized plain text, subprocess, and JSON stdout envelopes; failures and unknown shapes remain unchanged. Anthropic support is intentionally narrow: one client-managed `tool_use` turn, matching `tool_result` string content, and recognized Messages JSON/SSE event shapes. Other tools, blocks, protocols, or malformed events pass through without speculation.
+
+Speculation is process-local and bounded by pending-turn, rewrite-LRU, concurrent-prefetch, response-buffer, completion-token, and configurable prefetch-TTL limits (`--prefetch-ttl-ms`). Candidate errors or misses before response headers are committed fall back to the real upstream; after candidate bytes are sent, HTTP cannot transparently switch responses, so a later stream failure closes the client stream. It can add provider inference/token usage; local cancellation does not prove remote inference or billing stopped. `wrap --protocol openai|anthropic|auto` sets `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, or both; `--summary` prints aggregate proxy counters to stderr on exit. No general speedup or named harness compatibility claim is established. Keep API keys in the child environment; credentials are forwarded only to the explicitly configured upstream and are not logged. OpenAI Responses and other protocols remain unsupported. See the [transparent-proxy plan](docs/TRANSPARENT_PROXY_PLAN.md) for scope and limitations.
 
 `CalibrationAuditor` reports rolling multiclass Brier score, clipped surprise, and empirical selected-hit rate versus any supplied Cantelli bound. After a configurable minimum window it can make the adaptive router abstain for a tool/context when a Wilson lower bound on recent hits remains below the mean supplied lower bound. Optional `persistence_path` plus a `workspace_fingerprint` callback stores score records (not raw outcomes) in private atomic JSON and discards stale metrics when the digest changes. This is an operational guardrail using repeated sliding-window checks, not a proof of calibration or a statistically valid distribution-shift detector. `BayesianOutcomeModel` already offers separate opt-in atomic persistence for posterior counts keyed by context fingerprint.
 

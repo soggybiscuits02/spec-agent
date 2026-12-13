@@ -1,9 +1,10 @@
-"""Command-line entry points for the explicit OpenAI Chat Completions proxy."""
+"""Command-line entry points for explicit OpenAI/Anthropic API proxying."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -16,18 +17,21 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="spec-agent")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    serve = subparsers.add_parser("serve", help="run an OpenAI Chat Completions pass-through proxy")
+    serve = subparsers.add_parser("serve", help="run the loopback Chat Completions/Messages proxy")
     _add_proxy_options(serve)
 
     wrap = subparsers.add_parser(
-        "wrap", help="run a compatible child command with OPENAI_BASE_URL pointed at the proxy"
+        "wrap", help="run a child command with its selected API Base URL pointed at the proxy"
     )
     wrap.add_argument("--upstream", required=True, help="upstream API base URL, e.g. https://api.openai.com/v1")
     wrap.add_argument("--host", default="127.0.0.1", help="loopback bind address (default: 127.0.0.1)")
     wrap.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     wrap.add_argument("--max-concurrent-requests", type=int, default=32)
-    wrap.add_argument("--base-url-env", default="OPENAI_BASE_URL", help="child env var to override")
-    wrap.add_argument("command_args", nargs=argparse.REMAINDER, help="child command after --")
+    wrap.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
+    wrap.add_argument("--protocol", choices=("openai", "anthropic", "auto"), default="openai")
+    wrap.add_argument("--base-url-env", default=None, help="override the protocol's default Base URL environment variable")
+    wrap.add_argument("--summary", action="store_true", help="print aggregate proxy telemetry to stderr on exit")
+    wrap.add_argument("command_args",  nargs=argparse.REMAINDER, help="child command after --")
     return parser
 
 
@@ -37,15 +41,24 @@ def _add_proxy_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-concurrent-requests", type=int, default=32)
+    parser.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
 
 
 def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIChatCompletionsProxy:
+    protocol = getattr(args, "protocol", "auto")
+    enabled_protocols = {
+        "openai": {"openai"},
+        "anthropic": {"anthropic"},
+        "auto": {"openai", "anthropic"},
+    }[protocol]
     return OpenAIChatCompletionsProxy(
         args.upstream,
         host=args.host,
         port=args.port if port is None else port,
         max_request_bytes=args.max_request_bytes,
         max_concurrent_requests=args.max_concurrent_requests,
+        prefetch_ttl_ms=getattr(args, "prefetch_ttl_ms", 10_000),
+        enabled_protocols=enabled_protocols,
     )
 
 
@@ -53,7 +66,7 @@ async def _serve(args: argparse.Namespace) -> int:
     proxy = _make_proxy(args)
     await proxy.start()
     print(
-        f"spec-agent OpenAI Chat Completions proxy listening on {args.host}:{proxy.bound_port}",
+        f"spec-agent API proxy listening on {args.host}:{proxy.bound_port}",
         file=sys.stderr,
         flush=True,
     )
@@ -74,7 +87,7 @@ async def _wrap(args: argparse.Namespace) -> int:
         child_command.pop(0)
     if not child_command:
         raise ValueError("wrap requires a child command after --")
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.base_url_env):
+    if args.base_url_env is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.base_url_env):
         raise ValueError("base-url-env must be an environment variable name")
     if args.host not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("wrap supports loopback only")
@@ -84,7 +97,15 @@ async def _wrap(args: argparse.Namespace) -> int:
     url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
     base_url = f"http://{url_host}:{proxy.bound_port}/v1"
     env = os.environ.copy()
-    env[args.base_url_env] = base_url
+    if args.protocol == "openai":
+        env[args.base_url_env or "OPENAI_BASE_URL"] = base_url
+    elif args.protocol == "anthropic":
+        env[args.base_url_env or "ANTHROPIC_BASE_URL"] = base_url
+    else:
+        env["OPENAI_BASE_URL"] = base_url
+        env["ANTHROPIC_BASE_URL"] = base_url
+        if args.base_url_env:
+            env[args.base_url_env] = base_url
     print(f"spec-agent proxy listening at {base_url}", file=sys.stderr, flush=True)
     process: asyncio.subprocess.Process | None = None
     try:
@@ -102,6 +123,13 @@ async def _wrap(args: argparse.Namespace) -> int:
                 process.kill()
                 await process.wait()
         await proxy.close()
+        if args.summary:
+            print(
+                "spec-agent summary: "
+                + json.dumps(proxy.coordinator.summary(), sort_keys=True, separators=(",", ":")),
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
