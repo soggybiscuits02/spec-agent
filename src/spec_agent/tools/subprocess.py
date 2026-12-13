@@ -7,6 +7,8 @@ registered tool and provide its arguments, but cannot submit a shell string.
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +66,7 @@ class SubprocessTool:
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = max_output_bytes
         self.read_only_tools = frozenset(read_only_tools)
+        self.early_dispatch_safe_tools = self.read_only_tools
         unknown = self.read_only_tools - self.command_builders.keys()
         if unknown:
             raise ValueError(f"read_only_tools includes unknown tools: {sorted(unknown)}")
@@ -96,6 +99,7 @@ class SubprocessTool:
                 cwd=self.cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
             raise ToolExecutionError(f"could not start {argv[0]!r}: {exc}") from exc
@@ -105,11 +109,15 @@ class SubprocessTool:
                 process.communicate(), timeout=self.timeout_seconds
             )
         except asyncio.TimeoutError as exc:
-            process.kill()
-            stdout_bytes, stderr_bytes = await process.communicate()
+            await self._kill_process_tree(process)
+            await process.communicate()
             raise ToolExecutionError(
                 f"command timed out after {self.timeout_seconds:g}s: {argv!r}"
             ) from exc
+        except asyncio.CancelledError:
+            await self._kill_process_tree(process)
+            await process.communicate()
+            raise
 
         stdout = self._decode_bounded(stdout_bytes)
         stderr = self._decode_bounded(stderr_bytes)
@@ -121,6 +129,21 @@ class SubprocessTool:
             elapsed_seconds=loop.time() - started,
         )
         return result.as_tool_output()
+
+    @staticmethod
+    async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
+        if process.returncode is not None:
+            return
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            if process.returncode is None:
+                process.kill()
 
     def _decode_bounded(self, value: bytes) -> str:
         truncated = len(value) > self.max_output_bytes

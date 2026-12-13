@@ -19,6 +19,8 @@ from typing import Any
 from spec_agent import AbstractToolState
 from spec_agent.core.engine import MAX_SPECULATIVE_BRANCHES
 from spec_agent.core.engine import SpeculativeAgentEngine
+from spec_agent.core.calibration import CalibrationAuditor
+from spec_agent.core.bayesian import GitWorkspaceFingerprint
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.models.local_vllm import OpenAICompatibleTarget, OpenAICompatibleWorldModel
 from spec_agent.tools import SubprocessTool, canonicalize_pytest_output, pytest_outcome_counts
@@ -113,9 +115,21 @@ async def run_mode(
     mode: str,
     max_branches: int = 1,
     include_raw_tool_output: bool = False,
+    calibration_persistence_path: Path | None = None,
 ) -> dict[str, Any]:
-    executor = SubprocessTool(TOOL_BUILDERS, cwd=root, timeout_seconds=60)
+    executor = SubprocessTool(
+        TOOL_BUILDERS,
+        cwd=root,
+        timeout_seconds=60,
+        read_only_tools=tuple(TOOL_BUILDERS),
+    )
     gate = AdaptiveSpeculationGate()
+    workspace_fingerprint = GitWorkspaceFingerprint(root)
+    calibration = CalibrationAuditor(
+        persistence_path=calibration_persistence_path,
+        workspace_fingerprint=(lambda: workspace_fingerprint())
+        if calibration_persistence_path is not None else None,
+    )
     engine = SpeculativeAgentEngine(
         target,
         world,
@@ -123,6 +137,7 @@ async def run_mode(
         abstract_state_extractor=benchmark_abstract_state,
         adaptive_gate=gate,
         max_speculative_branches=max_branches,
+        calibration_auditor=calibration,
     )
     history: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -176,6 +191,7 @@ async def run_mode(
             "target": target.usage_records[target_usage_start:],
             "world": world.usage_records[world_usage_start:],
         },
+        "calibration_metrics": calibration.metrics(),
         "gate_profiles": {
             name: {
                 "tool_latencies_ms": profile.latencies_ms,
@@ -195,6 +211,10 @@ async def main_async() -> None:
     parser.add_argument("--include-raw-tool-output", action="store_true", help="include potentially sensitive raw command output in the JSON report")
     parser.add_argument("--disable-streaming", action="store_true", help="use non-streaming target requests")
     parser.add_argument("--include-stream-usage", action="store_true", help="request final provider usage chunks when supported")
+    parser.add_argument(
+        "--calibration-state", type=Path, default=None,
+        help="opt in to private, workspace-digest-bound rolling calibration state JSON",
+    )
     parser.add_argument("--output", type=Path, default=Path("benchmarks/results/pipeline_benchmark.json"))
     args = parser.parse_args()
     if args.steps < 1:
@@ -212,9 +232,9 @@ async def main_async() -> None:
     world = OpenAICompatibleWorldModel(client, world_name, temperature=0)
     root = args.root.resolve()
 
-    baseline = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="sequential", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
-    ste = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="speculative", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
-    adaptive = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="adaptive", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output)
+    baseline = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="sequential", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output, calibration_persistence_path=args.calibration_state)
+    ste = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="speculative", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output, calibration_persistence_path=args.calibration_state)
+    adaptive = await run_mode(root=root, steps=args.steps, target=target, world=world, mode="adaptive", max_branches=args.branches, include_raw_tool_output=args.include_raw_tool_output, calibration_persistence_path=args.calibration_state)
     report = {
         "benchmark": "live-openai-compatible-repository-agent",
         "measured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -226,6 +246,7 @@ async def main_async() -> None:
         "raw_tool_outputs_included": args.include_raw_tool_output,
         "streaming_target": not args.disable_streaming,
         "stream_usage_requested": args.include_stream_usage,
+        "calibration_state_persisted": args.calibration_state is not None,
         "tool_commands": sorted(TOOL_BUILDERS),
         "artificial_delays": False,
         "verification_policy": "ASV canonical state: subprocess exit code/schema, pytest outcome counts; test duration excluded from target context",
@@ -258,6 +279,9 @@ async def main_async() -> None:
             "ASV canonicalizes both baseline and speculative tool observations; pytest duration is omitted from the target context.",
             "The pytest abstraction assumes outcome counts and exit code suffice for this task; this assumption is not a task-quality guarantee.",
             "Cancellation latency measures local asyncio task cleanup, not confirmed remote provider abort or compute savings.",
+            "Brier and surprise are rolling descriptive metrics; Wilson-vs-Cantelli checks run only when a predictor supplies posterior concentration and are not calibration or distribution-shift guarantees.",
+            "The built-in LLM world model does not supply posterior concentration, so this live benchmark will report zero Cantelli-bound audit samples unless paired with a Bayesian predictor."
+            "Early dispatch is exercised only for tools declared read-only; the benchmark guard detects workspace changes after execution but cannot undo them.",
             "A single run is not a general performance or task-quality guarantee.",
         ],
     }

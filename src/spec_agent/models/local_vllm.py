@@ -11,11 +11,12 @@ import inspect
 import json
 import time
 from collections.abc import Callable
-from typing import Any, Mapping
+from typing import Any, Awaitable, Mapping
 
 from spec_agent.core.engine import History, ToolCall
 from spec_agent.core.prediction import OutcomePrediction
 from spec_agent.models.lifecycle import BackendLifecycleHook
+from spec_agent.models.streaming_json import JsonObjectStreamDetector
 
 
 def _field(obj: Any, key: str) -> Any:
@@ -84,6 +85,23 @@ class OpenAICompatibleTarget:
         self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, history: History) -> Mapping[str, Any]:
+        return await self._complete(history)
+
+    async def call_with_early_dispatch(
+        self,
+        history: History,
+        callback: Callable[[ToolCall], Awaitable[None]],
+        safe_tool_names: frozenset[str],
+    ) -> Mapping[str, Any]:
+        """Stream a first-turn call and notify once a safe tool JSON object closes."""
+        return await self._complete(history, callback, safe_tool_names)
+
+    async def _complete(
+        self,
+        history: History,
+        early_callback: Callable[[ToolCall], Awaitable[None]] | None = None,
+        safe_tool_names: frozenset[str] = frozenset(),
+    ) -> Mapping[str, Any]:
         request_started = time.perf_counter()
         phase = "continuation" if history and history[-1].get("role") == "tool" else "tool_call"
         request: dict[str, Any] = {
@@ -108,7 +126,13 @@ class OpenAICompatibleTarget:
             "temperature": self.temperature,
         }
         if self.streaming:
-            return await self._stream_completion(request, phase, request_started)
+            return await self._stream_completion(
+                request,
+                phase,
+                request_started,
+                early_callback=early_callback if phase == "tool_call" else None,
+                safe_tool_names=safe_tool_names,
+            )
 
         response = await self.client.chat.completions.create(**request)
         usage = _usage_snapshot(response, self.model) or {"model": self.model}
@@ -121,7 +145,13 @@ class OpenAICompatibleTarget:
         return self._parse_message(response.choices[0].message)
 
     async def _stream_completion(
-        self, request: dict[str, Any], phase: str, request_started: float
+        self,
+        request: dict[str, Any],
+        phase: str,
+        request_started: float,
+        *,
+        early_callback: Callable[[ToolCall], Awaitable[None]] | None = None,
+        safe_tool_names: frozenset[str] = frozenset(),
     ) -> Mapping[str, Any]:
         stream_request = {**request, "stream": True}
         if self.include_stream_usage:
@@ -139,10 +169,13 @@ class OpenAICompatibleTarget:
             "provider_usage_received": False,
             "stream_close_completed": False,
             "control_plane_abort_requested": False,
+            "early_dispatch_started": False,
         }
         content_parts: list[str] = []
         content_characters = 0
         tool_fragments: dict[int, dict[str, str]] = {}
+        argument_detectors: dict[int, JsonObjectStreamDetector] = {}
+        early_dispatched: set[int] = set()
         try:
             async for chunk in stream:
                 request_id = self.request_id_extractor(chunk)
@@ -157,6 +190,9 @@ class OpenAICompatibleTarget:
                     record["provider_usage_received"] = True
                 choices = _field(chunk, "choices") or []
                 for choice in choices:
+                    finish_reason = _field(choice, "finish_reason")
+                    if isinstance(finish_reason, str) and finish_reason:
+                        record["finish_reason"] = finish_reason
                     delta = _field(choice, "delta")
                     if delta is None:
                         continue
@@ -179,10 +215,30 @@ class OpenAICompatibleTarget:
                         arguments = _field(function, "arguments") if function is not None else None
                         if isinstance(name, str):
                             state["name"] += name
+                        detector = argument_detectors.setdefault(index, JsonObjectStreamDetector())
                         if isinstance(arguments, str):
                             state["arguments"] += arguments
                             if len(state["arguments"]) > self.max_stream_tool_argument_chars:
                                 raise ValueError("stream exceeded max_stream_tool_argument_chars")
+                            detector.feed(arguments)
+                        if (
+                            early_callback is not None
+                            and index not in early_dispatched
+                            and detector.complete
+                            and state["name"] == "agent_tool"
+                        ):
+                            early_dispatched.add(index)
+                            try:
+                                early_call = self._tool_call_payload(state["arguments"])
+                                if early_call.name in safe_tool_names:
+                                    await early_callback(early_call)
+                                    record["early_dispatch_started"] = True
+                                    record["early_dispatch_tool"] = early_call.name
+                                    record["early_dispatch_ms"] = (
+                                        time.perf_counter() - request_started
+                                    ) * 1000
+                            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                                record["early_dispatch_error"] = f"{type(exc).__name__}: {exc}"
                         output_seen = output_seen or bool(name or arguments)
                     if output_seen:
                         record["chunks_with_output"] += 1
@@ -218,15 +274,34 @@ class OpenAICompatibleTarget:
         if tool_fragments:
             if len(tool_fragments) != 1:
                 raise ValueError("stream returned multiple tool calls; exactly one is supported")
+            if (
+                record["early_dispatch_started"]
+                and record.get("finish_reason") != "tool_calls"
+            ):
+                raise ValueError("early-dispatched stream did not finish with tool_calls")
             function_call = next(iter(tool_fragments.values()))
             if function_call["name"] and function_call["name"] != "agent_tool":
                 raise ValueError("stream returned an unregistered function name")
             try:
-                payload = json.loads(function_call["arguments"])
-                return {"tool": payload["name"], "args": payload.get("arguments", {})}
-            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                parsed_call = self._tool_call_payload(function_call["arguments"])
+                return {"tool": parsed_call.name, "args": parsed_call.arguments}
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 raise ValueError("model returned an invalid streamed agent_tool payload") from exc
         return {"content": "".join(content_parts)}
+
+    @staticmethod
+    def _tool_call_payload(arguments: str) -> ToolCall:
+        def reject_non_json_constant(value: str) -> None:
+            raise ValueError(f"non-RFC-8259 JSON constant: {value}")
+
+        payload = json.loads(arguments, parse_constant=reject_non_json_constant)
+        if not isinstance(payload, dict):
+            raise ValueError("agent_tool payload must be a JSON object")
+        name = payload.get("name")
+        call_arguments = payload.get("arguments", {})
+        if not isinstance(name, str) or not name or not isinstance(call_arguments, dict):
+            raise ValueError("agent_tool payload must contain a tool name and object arguments")
+        return ToolCall(name, call_arguments)
 
     @staticmethod
     def _parse_message(message: Any) -> Mapping[str, Any]:

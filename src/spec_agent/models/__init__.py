@@ -3,6 +3,7 @@
 from .base import AsyncTargetModel, AsyncWorldModel
 from .backend_control import BackendControlPlaneError, HttpBackendLifecycleHook
 from .lifecycle import BackendLifecycleHook
+from .streaming_json import JsonObjectStreamDetector
 
 __all__ = [
     "AsyncTargetModel",
@@ -10,4 +11,5 @@ __all__ = [
     "BackendControlPlaneError",
     "BackendLifecycleHook",
     "HttpBackendLifecycleHook",
+    "JsonObjectStreamDetector",
 ]

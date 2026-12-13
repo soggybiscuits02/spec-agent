@@ -358,6 +358,7 @@ class IsolatedToolRunner:
         *,
         cwd: str | Path,
         publish_on_success: Sequence[str] = (),
+        early_dispatch_safe_tools: Sequence[str] = (),
         timeout_seconds: float = 30.0,
         max_output_bytes: int = 1_000_000,
         max_file_bytes: int = 128 * 1024 * 1024,
@@ -369,6 +370,10 @@ class IsolatedToolRunner:
         unknown = self.publish_on_success - self.command_builders.keys()
         if unknown:
             raise ValueError(f"publish_on_success includes unknown tools: {sorted(unknown)}")
+        self.early_dispatch_safe_tools = frozenset(early_dispatch_safe_tools)
+        unknown_early = self.early_dispatch_safe_tools - self.command_builders.keys()
+        if unknown_early or self.early_dispatch_safe_tools & self.publish_on_success:
+            raise ValueError("early-dispatch tools must be registered and cannot publish workspace changes")
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = max_output_bytes
         self.max_file_bytes = max_file_bytes

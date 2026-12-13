@@ -1,6 +1,7 @@
 """Speculative Tool Execution (STE) primitives for asynchronous agents."""
 
 from .core.bayesian import BayesianOutcomeModel, GitWorkspaceFingerprint, WorkspaceFingerprint
+from .core.calibration import CalibrationAuditor
 from .core.engine import SpeculativeAgentEngine, ToolCall
 from .core.gate import AdaptiveSpeculationGate, GateDecision
 from .core.prediction import OutcomePrediction
@@ -10,6 +11,7 @@ __all__ = [
     "AbstractToolState",
     "AdaptiveSpeculationGate",
     "BayesianOutcomeModel",
+    "CalibrationAuditor",
     "GateDecision",
     "GitWorkspaceFingerprint",
     "OutcomePrediction",

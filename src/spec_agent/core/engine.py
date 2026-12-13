@@ -6,9 +6,10 @@ import asyncio
 import math
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeAlias
 
+from .calibration import CalibrationAuditor
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .memory import HistoryTransaction, SpeculativeMemory
 from .prediction import OutcomePrediction
@@ -82,6 +83,7 @@ class SpeculativeAgentEngine:
         adaptive_compute_weight_ms_per_unit: float = 0.0,
         adaptive_contention_alpha: float = 0.1,
         adaptive_probability_failure_delta: float = 0.05,
+        calibration_auditor: CalibrationAuditor | None = None,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -121,6 +123,7 @@ class SpeculativeAgentEngine:
         self.adaptive_compute_weight_ms_per_unit = adaptive_compute_weight_ms_per_unit
         self.adaptive_contention_alpha = adaptive_contention_alpha
         self.adaptive_probability_failure_delta = adaptive_probability_failure_delta
+        self.calibration_auditor = calibration_auditor
         self.last_step_metrics: dict[str, Any] = {}
         self._predictor_observation_error: str | None = None
 
@@ -148,14 +151,100 @@ class SpeculativeAgentEngine:
     ) -> tuple[History, float, bool]:
         """Overlap prediction and target continuation with the real tool call.
 
-        A predictor failure or verification miss discards the candidate and
-        recomputes from the real output. Real tool and target errors propagate.
+        When the target supports incremental tool-call dispatch and the
+        executor explicitly marks a tool early-safe, the engine starts only
+        that read-only/sandbox-declared tool and prediction while the target
+        stream drains. Candidate continuations wait until the final streamed
+        call is parsed and compared with the early call. A mismatch/error
+        cancels pending preflight tasks and follows the ordinary path.
         """
         started = time.perf_counter()
         transaction = self.memory.begin(history)
         snapshot = transaction.snapshot
-        call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
-        outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
+        early_call: ToolCall | None = None
+        early_real_task: asyncio.Task[tuple[str, float]] | None = None
+        early_prediction_task: asyncio.Task[tuple[list[_SpeculativeCandidate], float]] | None = None
+        early_continuation_tasks: dict[int, asyncio.Task[tuple[Mapping[str, Any], float]]] = {}
+        early_continuation_starter: asyncio.Task[None] | None = None
+        early_disabled = False
+        safe_names = frozenset(getattr(tool_executor, "early_dispatch_safe_tools", ()) or ())
+        early_target = getattr(self.target_llm, "call_with_early_dispatch", None)
+
+        async def start_early(call: ToolCall) -> None:
+            nonlocal early_call, early_real_task, early_prediction_task
+            nonlocal early_continuation_starter, early_disabled
+            if early_disabled or call.name not in safe_names:
+                return
+            if early_call is not None:
+                if call != early_call:
+                    early_disabled = True
+                    await self._cancel_tasks([
+                        early_real_task,
+                        early_prediction_task,
+                        early_continuation_starter,
+                        *early_continuation_tasks.values(),
+                    ])
+                    early_call = None
+                    early_real_task = None
+                    early_prediction_task = None
+                    early_continuation_starter = None
+                    early_continuation_tasks.clear()
+                return
+            early_call = call
+            early_real_task = asyncio.create_task(self._timed_tool(call, tool_executor))
+            early_prediction_task = asyncio.create_task(
+                self._predict_candidates(call, snapshot, self.max_speculative_branches)
+            )
+
+            async def continue_from_early_predictions() -> None:
+                try:
+                    candidates, _prediction_ms = await early_prediction_task
+                except Exception:
+                    return
+                for index, candidate in enumerate(candidates):
+                    early_continuation_tasks[index] = asyncio.create_task(
+                        self._continue_candidate(
+                            snapshot, call, candidate.normalized_observation
+                        )
+                    )
+
+            early_continuation_starter = asyncio.create_task(continue_from_early_predictions())
+
+        try:
+            if callable(early_target) and safe_names:
+                response = await early_target(deepcopy(snapshot), start_early, safe_names)
+            else:
+                response = await self.target_llm(deepcopy(snapshot))
+            call = self._tool_call(response)
+            if early_call is not None and call == early_call:
+                outcome = await self._continue_speculative(
+                    snapshot,
+                    call,
+                    tool_executor,
+                    transaction,
+                    prestarted_real_task=early_real_task,
+                    prestarted_prediction_task=early_prediction_task,
+                    prestarted_continuation_tasks=early_continuation_tasks,
+                    prestarted_continuation_starter=early_continuation_starter,
+                )
+            else:
+                await self._cancel_tasks([
+                    early_real_task,
+                    early_prediction_task,
+                    early_continuation_starter,
+                    *early_continuation_tasks.values(),
+                ])
+                outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
+        except BaseException:
+            await self._cancel_tasks([
+                early_real_task,
+                early_prediction_task,
+                early_continuation_starter,
+                *early_continuation_tasks.values(),
+            ])
+            if transaction.state.value == "open":
+                self.memory.rollback(transaction)
+            raise
         elapsed = time.perf_counter() - started
         self.last_step_metrics = {
             "tool_latency_ms": outcome.tool_latency_ms,
@@ -165,6 +254,14 @@ class SpeculativeAgentEngine:
             "cancellation_latency_ms": outcome.cancellation_latency_ms,
             "branch_count": outcome.branch_count,
             "verified": outcome.verified,
+            "early_dispatch_started": early_call is not None,
+            "early_dispatch_verified": early_call is not None and call == early_call,
+            "calibration": (
+                self.calibration_auditor.metrics(
+                    call.name, context_key=self._calibration_context_key(call)
+                )
+                if self.calibration_auditor is not None else None
+            ),
             "predictor_observation_error": self._predictor_observation_error,
             "elapsed_seconds": elapsed,
         }
@@ -191,6 +288,21 @@ class SpeculativeAgentEngine:
         snapshot = deepcopy(history)
         call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
         decision = selected_gate.evaluate(call.name)
+        calibration_context_key = self._calibration_context_key(call)
+        calibration_abstained = bool(
+            self.calibration_auditor is not None
+            and self.calibration_auditor.should_abstain(
+                call.name, context_key=calibration_context_key
+            )
+        )
+        if calibration_abstained:
+            decision = replace(
+                decision,
+                should_speculate=False,
+                branch_width=0,
+                expected_saving_ms=0.0,
+                reason="calibration auditor triggered fail-closed abstention",
+            )
         selected_width = 1 if decision.should_speculate else 0
         precomputed_predictions: Sequence[OutcomePrediction] | None = None
         branch_selection_ms = 0.0
@@ -202,7 +314,8 @@ class SpeculativeAgentEngine:
             and selected_gate.profile(call.name).total == 0
         )
         if (
-            self.max_speculative_branches > 1
+            not calibration_abstained
+            and self.max_speculative_branches > 1
             and callable(posterior_provider)
             and not cold_known_fast
         ):
@@ -249,6 +362,13 @@ class SpeculativeAgentEngine:
                 "branch_selection_error": branch_selection_error,
                 "cancellation_latency_ms": None,
                 "predictor_observation_error": self._predictor_observation_error,
+                "calibration": (
+                    self.calibration_auditor.metrics(
+                        call.name, context_key=self._calibration_context_key(call)
+                    )
+                    if self.calibration_auditor is not None else None
+                ),
+                "calibration_abstained": calibration_abstained,
                 "elapsed_seconds": elapsed,
             }
             return updated, elapsed, None, decision
@@ -261,6 +381,10 @@ class SpeculativeAgentEngine:
             transaction,
             max_branches=selected_width,
             precomputed_predictions=precomputed_predictions,
+            audit_lower_bound=(
+                decision.estimated_hit_rate
+                if decision.posterior_hit_std is not None else None
+            ),
         )
         selected_gate.record_telemetry(
             call.name,
@@ -280,13 +404,29 @@ class SpeculativeAgentEngine:
             "rollback_latency_ms": outcome.rollback_latency_ms,
             "cancellation_latency_ms": outcome.cancellation_latency_ms,
             "branch_count": outcome.branch_count,
-            "branch_selection_ms": branch_selection_ms,
             "branch_selection_error": branch_selection_error,
             "verified": outcome.verified,
             "predictor_observation_error": self._predictor_observation_error,
+            "calibration": (
+                self.calibration_auditor.metrics(
+                    call.name, context_key=self._calibration_context_key(call)
+                )
+                if self.calibration_auditor is not None else None
+            ),
+            "calibration_abstained": calibration_abstained,
             "elapsed_seconds": elapsed,
         }
         return outcome.history, elapsed, outcome.verified, decision
+
+    def _calibration_context_key(self, call: ToolCall) -> str:
+        provider = getattr(self.world_model, "context_fingerprint", None)
+        if callable(provider):
+            try:
+                value = provider(call)
+            except Exception:
+                return "context-unavailable"
+            return value if isinstance(value, str) and value else "context-unavailable"
+        return "default"
 
     def _observe_real_output(self, call: ToolCall, output: str) -> None:
         """Feed actual observations to optional synchronous online predictors."""
@@ -301,6 +441,24 @@ class SpeculativeAgentEngine:
             # failure is surfaced in the per-step telemetry and prediction
             # remains fail-closed on subsequent cache misses.
             self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    async def _cancel_tasks(tasks: Sequence[asyncio.Task[Any] | None]) -> None:
+        active = [task for task in tasks if task is not None]
+        for task in active:
+            if not task.done():
+                task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+
+    async def _timed_tool(
+        self, call: ToolCall, tool_executor: ToolExecutor
+    ) -> tuple[str, float]:
+        tool_started = time.perf_counter()
+        output = await tool_executor(call)
+        if not isinstance(output, str):
+            raise TypeError("tool executor must return a string")
+        return output, (time.perf_counter() - tool_started) * 1000
 
     async def _continue_sequential(
         self, snapshot: History, call: ToolCall, tool_executor: ToolExecutor
@@ -325,6 +483,11 @@ class SpeculativeAgentEngine:
         *,
         max_branches: int | None = None,
         precomputed_predictions: Sequence[OutcomePrediction] | None = None,
+        prestarted_real_task: asyncio.Task[tuple[str, float]] | None = None,
+        prestarted_prediction_task: asyncio.Task[tuple[list[_SpeculativeCandidate], float]] | None = None,
+        prestarted_continuation_tasks: dict[int, asyncio.Task[tuple[Mapping[str, Any], float]]] | None = None,
+        prestarted_continuation_starter: asyncio.Task[None] | None = None,
+        audit_lower_bound: float | None = None,
     ) -> _SpeculationOutcome:
         """Race real execution against bounded outcome branches.
 
@@ -334,25 +497,20 @@ class SpeculativeAgentEngine:
         is cancelled before corrected reasoning begins. Remote provider work
         may continue despite local task cancellation.
         """
-        async def timed_tool() -> tuple[str, float]:
-            tool_started = time.perf_counter()
-            output = await tool_executor(call)
-            if not isinstance(output, str):
-                raise TypeError("tool executor must return a string")
-            return output, (time.perf_counter() - tool_started) * 1000
-
         branch_limit = self.max_speculative_branches if max_branches is None else max_branches
         if not 1 <= branch_limit <= MAX_SPECULATIVE_BRANCHES:
             raise ValueError(
                 f"max_branches must be between 1 and {MAX_SPECULATIVE_BRANCHES}"
             )
-        real_task = asyncio.create_task(timed_tool())
-        prediction_task = asyncio.create_task(
+        real_task = prestarted_real_task or asyncio.create_task(
+            self._timed_tool(call, tool_executor)
+        )
+        prediction_task = prestarted_prediction_task or asyncio.create_task(
             self._predict_candidates(
                 call, snapshot, branch_limit, precomputed_predictions=precomputed_predictions
             )
         )
-        continuation_tasks: dict[int, asyncio.Task[tuple[Mapping[str, Any], float]]] = {}
+        continuation_tasks = prestarted_continuation_tasks if prestarted_continuation_tasks is not None else {}
         transaction_finalized = False
 
         def commit_transaction() -> None:
@@ -393,6 +551,25 @@ class SpeculativeAgentEngine:
                     return index, actual_observation
             return None, actual_observation
 
+        def audit_outcome(
+            candidates: list[_SpeculativeCandidate],
+            actual_observation: str,
+            branch_index: int | None,
+        ) -> None:
+            if self.calibration_auditor is None or not candidates:
+                return
+            self.calibration_auditor.observe(
+                call.name,
+                [
+                    OutcomePrediction(candidate.normalized_observation, candidate.probability)
+                    for candidate in candidates
+                ],
+                actual_observation,
+                selected_lower_bound=audit_lower_bound,
+                selected_hit=(branch_index is not None) if audit_lower_bound is not None else None,
+                context_key=self._calibration_context_key(call),
+            )
+
         async def corrected(
             real_output: str,
             tool_latency_ms: float,
@@ -432,6 +609,8 @@ class SpeculativeAgentEngine:
                 # Predictor errors fail closed; the sole real tool observation
                 # still receives an ordinary target continuation.
                 candidates, prediction_ms = [], None
+            if prestarted_continuation_starter is not None:
+                await prestarted_continuation_starter
 
             # If the tool completed before predictions were ready, compare now
             # and launch only the matching branch. A known miss spawns no doomed
@@ -440,21 +619,32 @@ class SpeculativeAgentEngine:
                 real_output, tool_latency_ms = real_task.result()
                 self._observe_real_output(call, real_output)
                 branch_index, actual_observation = matched_branch(candidates, real_output)
+                audit_outcome(candidates, actual_observation, branch_index)
                 if branch_index is None:
+                    cancel_ms = await cancel_and_drain(list(continuation_tasks.values()))
                     return await corrected(
                         real_output, tool_latency_ms, actual_observation,
                         prediction_ms=prediction_ms, continuation_ms=None,
+                        cancel_ms=cancel_ms,
                     )
                 candidate = candidates[branch_index]
-                continuation_task = asyncio.create_task(
-                    self._continue_candidate(snapshot, call, candidate.normalized_observation)
-                )
+                losers = [
+                    task for index, task in continuation_tasks.items()
+                    if index != branch_index
+                ]
+                cancel_ms = await cancel_and_drain(losers)
+                continuation_task = continuation_tasks.get(branch_index)
+                if continuation_task is None:
+                    continuation_task = asyncio.create_task(
+                        self._continue_candidate(snapshot, call, candidate.normalized_observation)
+                    )
                 try:
                     thought, continuation_ms = await continuation_task
                 except Exception:
                     return await corrected(
                         real_output, tool_latency_ms, actual_observation,
                         prediction_ms=prediction_ms, continuation_ms=None,
+                        cancel_ms=cancel_ms,
                     )
                 committed = self._with_tool_result(
                     snapshot, call, candidate.normalized_observation
@@ -463,13 +653,14 @@ class SpeculativeAgentEngine:
                 commit_transaction()
                 return _SpeculationOutcome(
                     committed, True, tool_latency_ms, prediction_ms,
-                    continuation_ms, None, None, len(candidates),
+                    continuation_ms, None, cancel_ms, len(candidates),
                 )
 
-            for index, candidate in enumerate(candidates):
-                continuation_tasks[index] = asyncio.create_task(
-                    self._continue_candidate(snapshot, call, candidate.normalized_observation)
-                )
+            if not continuation_tasks:
+                for index, candidate in enumerate(candidates):
+                    continuation_tasks[index] = asyncio.create_task(
+                        self._continue_candidate(snapshot, call, candidate.normalized_observation)
+                    )
 
             if continuation_tasks:
                 await asyncio.wait(
@@ -482,6 +673,7 @@ class SpeculativeAgentEngine:
             real_output, tool_latency_ms = await real_task
             self._observe_real_output(call, real_output)
             branch_index, actual_observation = matched_branch(candidates, real_output)
+            audit_outcome(candidates, actual_observation, branch_index)
             if branch_index is None:
                 cancel_ms = await cancel_and_drain(list(continuation_tasks.values()))
                 return await corrected(
@@ -523,7 +715,12 @@ class SpeculativeAgentEngine:
             )
         except asyncio.CancelledError:
             await asyncio.gather(
-                cancel_and_drain([real_task, prediction_task, *continuation_tasks.values()]),
+                cancel_and_drain([
+                    real_task,
+                    prediction_task,
+                    *continuation_tasks.values(),
+                    *([prestarted_continuation_starter] if prestarted_continuation_starter else []),
+                ]),
                 return_exceptions=True,
             )
             if not transaction_finalized:
@@ -532,7 +729,12 @@ class SpeculativeAgentEngine:
             raise
         except BaseException:
             await asyncio.gather(
-                cancel_and_drain([real_task, prediction_task, *continuation_tasks.values()]),
+                cancel_and_drain([
+                    real_task,
+                    prediction_task,
+                    *continuation_tasks.values(),
+                    *([prestarted_continuation_starter] if prestarted_continuation_starter else []),
+                ]),
                 return_exceptions=True,
             )
             if not transaction_finalized:
