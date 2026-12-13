@@ -49,13 +49,19 @@ seq - [p\,hit+(1-p)\,miss]
 
 This value is strictly positive iff `E+R-A > O+(1-p)B`, the break-even inequality in `FORMAL_MODEL.md`. The router also applies policy guards (minimum hit rate and cold-start fast-tool bypass), so a positive point estimate is necessary but may not be sufficient for routing to STE. The proof does not turn noisy sample means into a statistical performance guarantee. ∎
 
+## Lemma 7 — ASV canonicalizes equal abstract observations
+
+**Claim.** In `abstract` mode, if two raw outputs map to equal `AbstractToolState` values, the speculative and sequential continuations receive identical serialized tool observations.
+
+**Proof.** The engine invokes the configured extractor on each raw output and serializes the resulting state with `AbstractToolState.to_observation()`. The serializer sorts object keys and uses a deterministic compact JSON representation. Equal state fields therefore serialize to identical strings. Both engine paths append that serialized observation to the same prior history and tool-call record before invoking the target. ∎
+
 ## Corollary — Conditional accepted continuation identity
 
-Suppose the exact-mode verifier accepts, the target is deterministic and stateless with respect to hidden state, and both candidate and sequential calls receive the same complete history and model configuration. By Lemma 5, each continuation sees the same tool-output string. The target therefore returns the same continuation. This corollary depends on the deterministic-model and equal-context assumptions; exact tool text alone is insufficient when a provider is stochastic or has hidden mutable state.
+Suppose the exact-mode verifier accepts, or ASV extracts equal states; the target is deterministic and stateless with respect to hidden state; and both candidate and sequential calls receive the same complete history and model configuration. Under exact mode, Lemma 5 gives identical tool strings. Under ASV, Lemma 7 gives identical canonical observations. The target therefore receives identical prompts and defines the same next-token distribution; a deterministic decoder returns the same continuation. This is input/distribution invariance, not proof that the abstraction preserved all task-relevant information or task reward.
 
 ## Non-claims
 
-- Prefix, JSON, and semantic verification do not establish byte-identical target contexts.
+- Prefix, JSON, and callback-based semantic verification do not establish byte-identical target contexts. ASV does so by canonicalization when extracted states compare equal, but does not establish that the abstraction is sufficient for task quality.
 - Python history rollback does not restore a remote or local model's KV cache.
 - No control-flow invariant can undo an external side effect from the one real tool call.
 - These proofs establish behavior of the implementation, not a statistical speedup or accuracy bound for a predictor.

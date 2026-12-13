@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from spec_agent import AbstractToolState
 from spec_agent.core.engine import SpeculativeAgentEngine
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.models.local_vllm import OpenAICompatibleTarget, OpenAICompatibleWorldModel
@@ -40,30 +41,39 @@ SYSTEM_PROMPT = (
 )
 
 
-def _pytest_summary(output: str) -> dict[str, int] | None:
-    if not output.startswith("exit_code: 0\n"):
-        return None
+def _pytest_counts(output: str) -> dict[str, int] | None:
     counts = {
         status: int(count)
         for count, status in re.findall(
             r"\b(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b", output
         )
     }
+    return counts or None
+
+
+def _pytest_summary(output: str) -> dict[str, int] | None:
+    if not output.startswith("exit_code: 0\n"):
+        return None
+    counts = _pytest_counts(output)
     return counts if counts and counts.get("passed", 0) > 0 else None
 
 
-def benchmark_semantic_verifier(predicted: str, actual: str) -> bool:
-    """Match exact tools, or equal successful pytest outcome counts.
 
-    Pytest wall-time text varies between runs; this comparator deliberately
-    ignores duration text but requires exit code zero and identical outcome
-    counts. It is a benchmark-specific semantic policy, not byte equivalence.
-    """
-    if predicted == actual:
-        return True
-    predicted_result = _pytest_summary(predicted)
-    actual_result = _pytest_summary(actual)
-    return predicted_result is not None and predicted_result == actual_result
+def benchmark_abstract_state(output: str) -> AbstractToolState:
+    """Canonicalize subprocess output; pytest timing text is not in its state."""
+    match = re.match(r"\Aexit_code: (-?\d+)\nstdout:\n(.*)\nstderr:\n(.*)\Z", output, re.DOTALL)
+    if match is None:
+        return AbstractToolState(None, "raw-text-v1", {"text": output})
+
+    exit_code = int(match.group(1))
+    pytest_counts = _pytest_counts(output)
+    if pytest_counts is not None:
+        return AbstractToolState(exit_code, "pytest-outcomes-v1", pytest_counts)
+    return AbstractToolState(
+        exit_code,
+        "subprocess-output-v1",
+        {"stdout": match.group(2), "stderr": match.group(3)},
+    )
 
 
 def make_client() -> tuple[Any, str, str]:
@@ -71,16 +81,22 @@ def make_client() -> tuple[Any, str, str]:
         from openai import AsyncOpenAI
     except ImportError as exc:
         raise SystemExit("Install the extras first: pip install -e '.[openai,test]'") from exc
-    target_model = os.getenv("SPEC_AGENT_TARGET_MODEL")
-    world_model = os.getenv("SPEC_AGENT_WORLD_MODEL")
+    target_model = os.getenv("SPEC_AGENT_TARGET_MODEL") or os.getenv("TARGET_MODEL")
+    world_model = os.getenv("SPEC_AGENT_WORLD_MODEL") or os.getenv("SPEC_MODEL")
+    base_url = (
+        os.getenv("SPEC_AGENT_BASE_URL")
+        or os.getenv("OPENAI_API_BASE")
+        or os.getenv("OPENAI_BASE_URL")
+    )
+    api_key = os.getenv("SPEC_AGENT_API_KEY") or os.getenv("OPENAI_API_KEY") or "EMPTY"
     if not target_model or not world_model:
         raise SystemExit(
-            "Set SPEC_AGENT_TARGET_MODEL and SPEC_AGENT_WORLD_MODEL. "
-            "For local vLLM, also set SPEC_AGENT_BASE_URL (and an API key if required)."
+            "Set SPEC_AGENT_TARGET_MODEL/SPEC_AGENT_WORLD_MODEL (or TARGET_MODEL/SPEC_MODEL). "
+            "For a compatible endpoint, set SPEC_AGENT_BASE_URL or OPENAI_API_BASE."
         )
     client = AsyncOpenAI(
-        base_url=os.getenv("SPEC_AGENT_BASE_URL"),
-        api_key=os.getenv("SPEC_AGENT_API_KEY", "EMPTY"),
+        base_url=base_url,
+        api_key=api_key,
         timeout=float(os.getenv("SPEC_AGENT_REQUEST_TIMEOUT", "120")),
     )
     return client, target_model, world_model
@@ -99,8 +115,8 @@ async def run_mode(
     engine = SpeculativeAgentEngine(
         target,
         world,
-        verification_mode="semantic",
-        semantic_verifier=benchmark_semantic_verifier,
+        verification_mode="abstract",
+        abstract_state_extractor=benchmark_abstract_state,
         adaptive_gate=gate,
     )
     history: list[dict[str, Any]] = [
@@ -187,7 +203,7 @@ async def main_async() -> None:
         "steps_per_mode": args.steps,
         "tool_commands": sorted(TOOL_BUILDERS),
         "artificial_delays": False,
-        "verification_policy": "exact for normal tools; pytest exit code plus equal outcome counts for pytest output",
+        "verification_policy": "ASV canonical state: subprocess exit code/schema, pytest outcome counts; test duration excluded from target context",
         "baseline": baseline,
         "speculative": ste,
         "adaptive": adaptive,
@@ -205,7 +221,8 @@ async def main_async() -> None:
         ),
         "limitations": [
             "Real endpoint/model requests and repository commands; serving versions and load affect results.",
-            "Semantic pytest verification ignores duration text and is not byte-for-byte context identity.",
+            "ASV canonicalizes both baseline and speculative tool observations; pytest duration is omitted from the target context.",
+            "The pytest abstraction assumes outcome counts and exit code suffice for this task; this assumption is not a task-quality guarantee.",
             "A single run is not a general performance or task-quality guarantee.",
         ],
     }

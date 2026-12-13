@@ -2,9 +2,10 @@
 
 from .core.engine import SpeculativeAgentEngine, ToolCall
 from .core.gate import AdaptiveSpeculationGate, GateDecision
-from .core.verifier import VerificationGate
+from .core.verifier import AbstractToolState, VerificationGate
 
 __all__ = [
+    "AbstractToolState",
     "AdaptiveSpeculationGate",
     "GateDecision",
     "SpeculativeAgentEngine",

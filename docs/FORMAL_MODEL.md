@@ -118,7 +118,32 @@ Then, whenever verification accepts, the committed one-step history and target c
 
 ### Why output equality alone is insufficient
 
-Equal tool strings cannot control nondeterministic model sampling, hidden provider caches, unrecorded system state, timestamps, or side effects. Conversely, prefix, parsed-JSON, and semantic policies can accept outputs that are not identical target inputs. They can be useful application policies, but they do not prove identical downstream context. The runtime makes no unconditional zero-degradation claim.
+Equal tool strings cannot control nondeterministic model sampling, hidden provider caches, unrecorded system state, timestamps, or side effects. Prefix, parsed-JSON, and callback-based semantic policies can accept outputs that are not identical target inputs. A callback that merely returns `True` does not canonicalize the target context. The runtime makes no unconditional task-quality or zero-degradation claim.
+
+### Abstract State Verification (ASV)
+
+Let an application define an extractor
+
+\[
+\alpha: \mathcal{O} \rightarrow \mathcal{S},\qquad
+\alpha(o)=\langle exit\_code, schema\_signature, semantic\_payload\rangle,
+\]
+
+and a deterministic canonical serializer `enc`. Define the equivalence relation
+
+\[
+o_1 \sim_\alpha o_2 \iff \alpha(o_1)=\alpha(o_2).
+\]
+
+The `abstract` verifier requires an extractor that returns an `AbstractToolState`. Importantly, the engine passes `enc(α(o_hat))` to the speculative target continuation and `enc(α(o))` to both the sequential and corrective target continuations. It does not pass the original raw output in ASV mode.
+
+**Proposition (policy-input equivalence under ASV).** If the extractor is deterministic, `o_hat ~_α o`, the prior history and tool call are equal, and both branches use the same target model and configuration, then the target receives identical serialized prompts in the speculative and real-output branches. Therefore their next-token probability distributions are equal, assuming the target's distribution is a function only of that prompt and configuration. If decoding is deterministic, the generated continuation is equal as well.
+
+**Proof.** By the equivalence assumption, `α(o_hat)=α(o)`. Deterministic canonical serialization gives `enc(α(o_hat))=enc(α(o))`. The engine appends these equal strings to the same prior history and tool-call record, so the complete model prompts are identical. A prompt-conditioned target policy under equal configuration therefore defines the same probability distribution over next tokens and, by autoregressive induction, the same distribution over continuations. A deterministic decoder returns the same continuation. ∎
+
+This proposition is about **policy-input/distribution invariance**, not semantic correctness. It does not prove that `α` preserves every fact needed for a task, that the abstract state is true, or that task reward is unchanged. A faulty or lossy extractor can erase relevant evidence. The `pytest` benchmark's outcome-count abstraction deliberately ignores elapsed-time text; that is appropriate only for tasks where timing is irrelevant. The checked-in 10/10 result is a single replay-cache trace, not a general acceptance-rate estimate.
+
+The exact-output theorem above remains a special case when `α` is the identity. For JSON, prefix, or callback-only semantic checks, equivalent verifier outcomes alone are insufficient unless both branches also feed the same canonical observation to the target.
 
 ## 6. Prefix caching is not KV rollback
 

@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Mapping, TypeAlias
 
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .memory import HistoryTransaction, SpeculativeMemory
-from .verifier import VerificationGate, VerificationMode
+from .verifier import AbstractStateExtractor, AbstractToolState, VerificationGate, VerificationMode
 
 History: TypeAlias = list[dict[str, Any]]
 TargetModel: TypeAlias = Callable[[History], Awaitable[Mapping[str, Any]]]
@@ -31,6 +31,16 @@ class ToolCall:
 
     def as_dict(self) -> dict[str, Any]:
         return {"name": self.name, "arguments": deepcopy(self.arguments)}
+
+
+@dataclass(frozen=True)
+class _SpeculativeCandidate:
+    raw_output: str
+    normalized_observation: str
+    abstract_state: AbstractToolState | None
+    thought: Mapping[str, Any]
+    prediction_latency_ms: float
+    continuation_latency_ms: float
 
 
 @dataclass(frozen=True)
@@ -61,6 +71,7 @@ class SpeculativeAgentEngine:
         *,
         verifier: VerificationGate | None = None,
         semantic_verifier: Callable[[str, str], bool] | None = None,
+        abstract_state_extractor: AbstractStateExtractor | None = None,
         memory: SpeculativeMemory | None = None,
         adaptive_gate: AdaptiveSpeculationGate | None = None,
     ) -> None:
@@ -69,6 +80,9 @@ class SpeculativeAgentEngine:
         self.verification_mode = verification_mode
         self.verifier = verifier or VerificationGate()
         self.semantic_verifier = semantic_verifier
+        self.abstract_state_extractor = abstract_state_extractor
+        if VerificationMode(verification_mode) is VerificationMode.ABSTRACT and abstract_state_extractor is None:
+            raise ValueError("abstract verification requires an abstract_state_extractor")
         self.memory = memory or SpeculativeMemory()
         self.adaptive_gate = adaptive_gate
 
@@ -143,7 +157,7 @@ class SpeculativeAgentEngine:
         if not isinstance(real_output, str):
             raise TypeError("tool executor must return a string")
         tool_latency_ms = (time.perf_counter() - tool_started) * 1000
-        updated = self._with_tool_result(snapshot, call, real_output)
+        updated = self._with_tool_result(snapshot, call, self._normalized_observation(real_output))
         thought = await self.target_llm(deepcopy(updated))
         updated.append({"role": "assistant", "content": self._content(thought)})
         return updated, tool_latency_ms
@@ -187,24 +201,43 @@ class SpeculativeAgentEngine:
             raise real_result
 
         real_output, tool_latency_ms = real_result
-        speculative_output: str | None = None
-        speculative_thought: Mapping[str, Any] | None = None
+        actual_state: AbstractToolState | None = None
+        actual_observation = real_output
+        if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+            try:
+                actual_state, actual_observation = self._abstract_observation(real_output)
+            except Exception:
+                self.memory.rollback(transaction)
+                raise
+
+        candidate: _SpeculativeCandidate | None = None
         prediction_ms: float | None = None
         continuation_ms: float | None = None
         if isinstance(speculative_result, BaseException):
             accepted = False
         else:
-            speculative_output, speculative_thought, prediction_ms, continuation_ms = speculative_result
-            accepted = self.verifier.verify(
-                speculative_output,
-                real_output,
-                mode=self.verification_mode,
-                semantic_verifier=self.semantic_verifier,
-            )
+            candidate = speculative_result
+            prediction_ms = candidate.prediction_latency_ms
+            continuation_ms = candidate.continuation_latency_ms
+            if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+                accepted = (
+                    candidate.abstract_state is not None
+                    and actual_state is not None
+                    and candidate.abstract_state.equivalent_to(actual_state)
+                )
+            else:
+                accepted = self.verifier.verify(
+                    candidate.raw_output,
+                    real_output,
+                    mode=self.verification_mode,
+                    semantic_verifier=self.semantic_verifier,
+                )
 
-        if accepted:
-            committed = self._with_tool_result(snapshot, call, speculative_output)
-            committed.append({"role": "assistant", "content": self._content(speculative_thought)})
+        if accepted and candidate is not None:
+            committed = self._with_tool_result(
+                snapshot, call, candidate.normalized_observation
+            )
+            committed.append({"role": "assistant", "content": self._content(candidate.thought)})
             self.memory.commit(transaction)
             return _SpeculationOutcome(
                 committed, True, tool_latency_ms, prediction_ms, continuation_ms, None
@@ -212,7 +245,7 @@ class SpeculativeAgentEngine:
 
         rollback_started = time.perf_counter()
         rollback = self.memory.rollback(transaction)
-        corrected = self._with_tool_result(rollback, call, real_output)
+        corrected = self._with_tool_result(rollback, call, actual_observation)
         corrected_thought = await self.target_llm(deepcopy(corrected))
         corrected.append({"role": "assistant", "content": self._content(corrected_thought)})
         rollback_ms = (time.perf_counter() - rollback_started) * 1000
@@ -222,17 +255,36 @@ class SpeculativeAgentEngine:
 
     async def _speculative_continuation(
         self, call: ToolCall, snapshot: History
-    ) -> tuple[str, Mapping[str, Any], float, float]:
+    ) -> _SpeculativeCandidate:
         prediction_started = time.perf_counter()
         predicted_output = await self.world_model(call, deepcopy(snapshot))
         if not isinstance(predicted_output, str):
             raise TypeError("world model must return a string")
         prediction_ms = (time.perf_counter() - prediction_started) * 1000
-        speculative_history = self._with_tool_result(snapshot, call, predicted_output)
+        abstract_state: AbstractToolState | None = None
+        normalized = predicted_output
+        if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+            abstract_state, normalized = self._abstract_observation(predicted_output)
+        speculative_history = self._with_tool_result(snapshot, call, normalized)
         continuation_started = time.perf_counter()
         thought = await self.target_llm(deepcopy(speculative_history))
         continuation_ms = (time.perf_counter() - continuation_started) * 1000
-        return predicted_output, thought, prediction_ms, continuation_ms
+        return _SpeculativeCandidate(
+            predicted_output, normalized, abstract_state, thought, prediction_ms, continuation_ms
+        )
+
+    def _abstract_observation(self, output: str) -> tuple[AbstractToolState, str]:
+        assert self.abstract_state_extractor is not None
+        state = self.abstract_state_extractor(output)
+        if not isinstance(state, AbstractToolState):
+            raise TypeError("abstract state extractor must return AbstractToolState")
+        return state, state.to_observation()
+
+    def _normalized_observation(self, output: str) -> str:
+        if VerificationMode(self.verification_mode) is not VerificationMode.ABSTRACT:
+            return output
+        _state, observation = self._abstract_observation(output)
+        return observation
 
     @staticmethod
     def _tool_call(response: Mapping[str, Any]) -> ToolCall:

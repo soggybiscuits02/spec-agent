@@ -25,10 +25,10 @@ export SPEC_AGENT_BASE_URL=http://localhost:8000/v1
 export SPEC_AGENT_API_KEY=EMPTY
 export SPEC_AGENT_TARGET_MODEL=your-target-model
 export SPEC_AGENT_WORLD_MODEL=your-world-model
-python benchmarks/run_agent_benchmark.py --steps 10
+python benchmarks/benchmark_live_model.py --steps 10
 ```
 
-The browser preview host is irrelevant for a local CLI benchmark; `localhost` above is the Python process's own configured endpoint. Use actual provider endpoint configuration. The script uses real model requests and registered repository commands (`git`, `find`, `sed`, and pytest), runs sequential, always-speculative, and adaptive-gate traces, and records model names, per-step times, gate routes, verification outcomes, and provider usage counters where available. Cached-token counters are diagnostic only: they do not prove a specific prefix was reused or establish KV rollback complexity. It does not invent missing measurements. The pytest verifier intentionally compares only successful exit status and equal outcome counts; elapsed-time text is ignored. The agent benchmark is not run by the repository tests because it needs a live endpoint and may incur cost.
+The browser preview host is irrelevant for a local CLI benchmark; `localhost` above is the Python process's own configured endpoint. The runner also accepts `OPENAI_API_BASE`, `OPENAI_API_KEY`, `TARGET_MODEL`, and `SPEC_MODEL` as aliases. Use an endpoint and credentials you are authorized to use; the benchmark may incur inference cost. The script uses real model requests and registered repository commands (`git`, `find`, `sed`, and pytest), runs sequential, always-speculative, and adaptive-gate traces, and records model names, per-step times, gate routes, verification outcomes, and provider usage counters where available. Cached-token counters are diagnostic only: they do not prove a specific prefix was reused or establish KV rollback complexity. It does not invent missing measurements. The live agent runner uses ASV: for pytest, it serializes exit status and outcome counts into a canonical observation and omits elapsed-time text from the target context. This is an explicit task abstraction; a 10/10 replay match does not establish general prediction accuracy or task-quality equivalence. The agent benchmark is not run by the repository tests because it needs a live endpoint and may incur cost.
 
 ## Reporting requirements
 

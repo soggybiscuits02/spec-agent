@@ -276,19 +276,6 @@ def test_adaptive_engine_speculates_for_heavy_tool_and_updates_hit_rate():
     asyncio.run(run())
 
 
-def test_pytest_outcome_comparator_ignores_only_duration_not_failures():
-    import runpy
-    from pathlib import Path
-
-    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_agent_benchmark.py"
-    benchmark_semantic_verifier = runpy.run_path(str(benchmark_path))["benchmark_semantic_verifier"]
-    first = "exit_code: 0\nstdout:\n20 passed in 0.4s\nstderr:\n"
-    second = "exit_code: 0\nstdout:\n20 passed in 0.7s\nstderr:\n"
-    assert benchmark_semantic_verifier(first, second)
-    assert not benchmark_semantic_verifier(first, "exit_code: 1\nstdout:\n19 passed, 1 failed\nstderr:\n")
-    assert not benchmark_semantic_verifier(first, "exit_code: 0\nstdout:\n19 passed in 0.4s\nstderr:\n")
-
-
 def test_provider_cache_usage_counter_is_optional_telemetry():
     from types import SimpleNamespace
     from spec_agent.models.local_vllm import _usage_snapshot
@@ -336,3 +323,43 @@ def test_adaptive_gate_uses_expected_cost_break_even_equation():
     ).evaluate("tests")
     assert heavy.expected_saving_ms == approx(198.0)
     assert heavy.should_speculate
+
+
+def test_abstract_state_verification_canonicalizes_target_context():
+    import runpy
+    from pathlib import Path
+    from spec_agent.core.engine import SpeculativeAgentEngine
+
+    benchmark_path = Path(__file__).resolve().parents[1] / "benchmarks" / "run_agent_benchmark.py"
+    abstract_state = runpy.run_path(str(benchmark_path))["benchmark_abstract_state"]
+    predicted = "exit_code: 0\nstdout:\n23 passed in 0.02s\nstderr:\n"
+    actual = "exit_code: 0\nstdout:\n23 passed in 0.04s\nstderr:\n"
+    different = "exit_code: 0\nstdout:\n22 passed in 0.04s\nstderr:\n"
+    assert VerificationGate.verify(predicted, actual, "abstract", abstract_state_extractor=abstract_state)
+    assert not VerificationGate.verify(predicted, different, "abstract", abstract_state_extractor=abstract_state)
+    failed = "exit_code: 1\nstdout:\n23 passed, 1 failed in 0.04s\nstderr:\n"
+    assert not VerificationGate.verify(predicted, failed, "abstract", abstract_state_extractor=abstract_state)
+
+    async def run():
+        target_observations = []
+        async def target(history):
+            if history and history[-1].get("role") == "tool":
+                observed = history[-1]["content"]
+                target_observations.append(observed)
+                return {"content": f"continue:{observed}"}
+            return {"tool": "pytest_suite", "args": {}}
+        async def world(call, history):
+            return predicted
+        async def tool(call):
+            return actual
+
+        engine = SpeculativeAgentEngine(
+            target, world, verification_mode="abstract", abstract_state_extractor=abstract_state
+        )
+        initial = [{"role": "user", "content": "run tests"}]
+        speculative_history, _, accepted = await engine.execute_step_speculative(initial, tool)
+        sequential_history, _ = await engine.execute_step_sequential(initial, tool)
+        assert accepted
+        assert target_observations[0] == target_observations[1]
+        assert speculative_history == sequential_history
+    asyncio.run(run())

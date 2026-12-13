@@ -60,7 +60,7 @@ python benchmarks/benchmark_real_tools.py \
 
 This runs real `git`, `find`, and `pytest -q` subprocesses in the current checkout, measures wall time without injecting delay, and compares sequential tool execution with real tool execution overlapped with an exact-output cache lookup. The cache is primed from a previous **real command result**. Pytest results are also compared with a deliberately limited semantic rule (successful exit plus identical outcome counts; elapsed-time text is ignored). This is a tool-only replay benchmark, not an end-to-end agent or learned-prediction benchmark. Raw samples, command arguments, output hashes, exact/semantic matches, and environment details are written to JSON; a Markdown summary is written beside it.
 
-A run captured in this repository is available at [`benchmarks/results/real_tool_benchmark_2026-12-13.md`](benchmarks/results/real_tool_benchmark_2026-12-13.md), with raw measurements in the paired JSON file. In that run, `pytest_suite` took 248.324 ms sequentially versus 246.707 ms with the cache lookup overlapped; exact output matched 4/10 times, while the narrow test-outcome comparator matched 10/10. The local metadata commands took about 1.6–2.3 ms. These ten-run medians have no confidence intervals, and the small differences should be treated as process noise, not a measured speedup. These figures demonstrate the fast-tool overhead and the effect of ignoring pytest duration text—not an end-to-end STE speedup. Timings are environment-specific and should be regenerated on the machine being evaluated.
+A run captured in this repository is available at [`benchmarks/results/real_tool_benchmark_2026-12-13.md`](benchmarks/results/real_tool_benchmark_2026-12-13.md), with raw measurements in the paired JSON file. In that run, `pytest_suite` took 249.085 ms sequentially versus 249.211 ms with the cache lookup overlapped; exact output matched 5/10 times, while the narrow test-outcome comparator matched 10/10. The local metadata commands took about 1.6–2.4 ms. These ten-run medians have no confidence intervals, and the small differences should be treated as process noise, not a measured speedup. These figures demonstrate the fast-tool overhead and the effect of ignoring pytest duration text—not an end-to-end STE speedup. Timings are environment-specific and should be regenerated on the machine being evaluated.
 
 ### Full live-model benchmark
 
@@ -72,10 +72,10 @@ export SPEC_AGENT_BASE_URL=http://localhost:8000/v1
 export SPEC_AGENT_API_KEY=EMPTY
 export SPEC_AGENT_TARGET_MODEL=your-target-model
 export SPEC_AGENT_WORLD_MODEL=your-world-model
-python benchmarks/run_agent_benchmark.py --steps 10
+python benchmarks/benchmark_live_model.py --steps 10
 ```
 
-The script runs real model requests and a fixed allowlist of repository commands in sequential, always-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled, and writes per-step timing, routing, verification, and available provider-usage counters to JSON. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
+The script runs real model requests and a fixed allowlist of repository commands in sequential, always-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled and uses ASV to pass canonical states to both target branches. It writes per-step timing, routing, verification, and available provider-usage counters to JSON. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
 
 Benchmark methods, limitations, and reporting expectations are documented in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
 
@@ -119,9 +119,10 @@ The sample uses a prior real command response to make the prediction source expl
 - **`exact`**: strings are byte-for-byte equal.
 - **`json`**: parsed JSON values compare recursively, including type distinctions; this is not JSON Schema validation.
 - **`prefix`**: the predicted string is a prefix of the actual string. This is permissive and does not imply identical target inputs.
-- **`semantic`**: requires an application-supplied comparator and fails closed when absent. A semantic match is not a proof of equivalent model context.
+- **`semantic`**: requires an application-supplied comparator and fails closed when absent. It compares but does not canonicalize the target's observation, so a semantic match alone does not imply policy invariance.
+- **`abstract` (ASV)**: requires an extractor returning `AbstractToolState(exit_code, schema_signature, semantic_payload)`. Both baseline and speculative branches pass the canonical serialized state—not the noisy raw output—to the target. Equal extracted states therefore produce identical target observation text, conditional on an identical prior history. This is policy-input equivalence by construction, not proof that the abstraction preserves task-relevant information or task quality.
 
-The history transaction deep-copies Python message state and enforces one-shot commit/rollback. For a miss, the engine restores the original history branch and invokes the target with the real tool output. Actual KV-cache transactions need provider-specific branch isolation, restore, cancellation, and concurrency tests; they are not implemented here.
+The history transaction deep-copies Python message state and enforces one-shot commit/rollback. For a miss, the engine restores the original history branch and invokes the target with the real output (normalized through ASV when configured). Actual KV-cache transactions need provider-specific branch isolation, restore, cancellation, and concurrency tests; they are not implemented here.
 
 Some serving engines may automatically reuse an identical token prefix, but that cache is server-managed and may be evicted or unavailable across replicas. The OpenAI-compatible adapters retain cached-prompt-token counters when the provider returns them. Such counters are diagnostic telemetry, not proof of a pinned fork point, hardware rollback, or `O(|O_real|)` correction cost. See the [formal cache discussion](docs/FORMAL_MODEL.md#6-prefix-caching-is-not-kv-rollback).
 
@@ -168,6 +169,7 @@ src/spec_agent/
   models/     model protocols and OpenAI-compatible target/world adapters
   tools/      guarded subprocess tool and real-output replay cache
 docs/         architecture, formal model/proofs, benchmark protocol
+paper/        cautious LaTeX working draft; not submission-ready
 benchmarks/   real tool and opt-in live-model runners; plot utility
 benchmarks/results/
               checked-in real tool trace (JSON) and readable summary
