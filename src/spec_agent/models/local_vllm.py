@@ -10,10 +10,12 @@ import asyncio
 import inspect
 import json
 import time
+from collections.abc import Callable
 from typing import Any, Mapping
 
 from spec_agent.core.engine import History, ToolCall
 from spec_agent.core.prediction import OutcomePrediction
+from spec_agent.models.lifecycle import BackendLifecycleHook
 
 
 def _field(obj: Any, key: str) -> Any:
@@ -47,8 +49,10 @@ class OpenAICompatibleTarget:
     With ``streaming=True`` the adapter accumulates SSE deltas, records TTFT and
     emitted chunk counts, and closes the stream in ``finally`` on cancellation.
     Tool-call JSON is buffered and validated only after stream completion; this
-    adapter does not dispatch partial arguments. Provider-side abort and token
-    billing remain endpoint-specific.
+    adapter does not dispatch partial arguments. An optional lifecycle hook can
+    receive a request identifier extracted from chunks (by default, the chunk
+    ``id``); deployments must verify/map that identifier to their control API.
+    Provider-side abort and token billing remain endpoint-specific.
     """
 
     def __init__(
@@ -62,6 +66,8 @@ class OpenAICompatibleTarget:
         max_stream_tool_argument_chars: int = 128_000,
         max_stream_content_chars: int = 4_000_000,
         max_stream_chunks: int = 100_000,
+        backend_lifecycle_hook: BackendLifecycleHook | None = None,
+        request_id_extractor: Callable[[Any], str | None] | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -73,6 +79,8 @@ class OpenAICompatibleTarget:
         self.max_stream_tool_argument_chars = max_stream_tool_argument_chars
         self.max_stream_content_chars = max_stream_content_chars
         self.max_stream_chunks = max_stream_chunks
+        self.backend_lifecycle_hook = backend_lifecycle_hook
+        self.request_id_extractor = request_id_extractor or (lambda chunk: _field(chunk, "id"))
         self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, history: History) -> Mapping[str, Any]:
@@ -130,12 +138,16 @@ class OpenAICompatibleTarget:
             "cancelled": False,
             "provider_usage_received": False,
             "stream_close_completed": False,
+            "control_plane_abort_requested": False,
         }
         content_parts: list[str] = []
         content_characters = 0
         tool_fragments: dict[int, dict[str, str]] = {}
         try:
             async for chunk in stream:
+                request_id = self.request_id_extractor(chunk)
+                if isinstance(request_id, str) and request_id:
+                    record["request_id"] = request_id
                 record["chunks_received"] += 1
                 if record["chunks_received"] > self.max_stream_chunks:
                     raise ValueError("stream exceeded max_stream_chunks")
@@ -191,6 +203,16 @@ class OpenAICompatibleTarget:
                     record["stream_close_completed"] = True
                 except Exception as exc:
                     record["stream_close_error"] = f"{type(exc).__name__}: {exc}"
+            if record["cancelled"] and self.backend_lifecycle_hook is not None:
+                request_id = record.get("request_id")
+                if request_id:
+                    try:
+                        await self.backend_lifecycle_hook.on_preemptive_abort(request_id)
+                        record["control_plane_abort_requested"] = True
+                    except Exception as exc:
+                        record["control_plane_abort_error"] = f"{type(exc).__name__}: {exc}"
+                else:
+                    record["control_plane_abort_error"] = "stream did not expose a request id"
             self.usage_records.append(record)
 
         if tool_fragments:

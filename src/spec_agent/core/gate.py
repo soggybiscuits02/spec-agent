@@ -186,7 +186,7 @@ class AdaptiveSpeculationGate:
         compute_weight_ms_per_unit: float = 0.0,
         contention_alpha: float = 0.1,
         selection_overhead_ms: float = 0.0,
-        probability_risk_z: float = 1.0,
+        probability_failure_delta: float = 0.05,
     ) -> GateDecision:
         """Select K by enumerating an explicit latency-plus-compute objective.
 
@@ -198,21 +198,29 @@ class AdaptiveSpeculationGate:
         hit-mass is the sum of the top-K supplied
         probabilities; residual mass follows the miss/correction path.
 
-        The stage estimator uses ``kappa(K)=1+contention_alpha*(K-1)`` to
-        inflate candidate continuation time, charges cancellation on an
-        in-flight mismatch, and conservatively multiplies cancellation latency
-        by K when multiple requests must be torn down. Enumerating all widths
-        handles non-monotone utilities; the resulting choice is optimal only
-        for this stated point-estimate objective, not for the unknown real
-        latency/resource distribution.
+        When candidates include a shared Dirichlet concentration, cumulative
+        hit mass is reduced by the one-sided Cantelli deviation
+        ``sigma*sqrt((1-delta)/delta)`` and clamped to [0, 1]. This gives at
+        least ``1-delta`` posterior mass above the bound under the supplied
+        mean/variance assumptions, but is conservative and not a frequentist
+        calibration guarantee. The stage estimator uses
+        ``kappa(K)=1+contention_alpha*(K-1)`` to inflate candidate continuation
+        time, charges cancellation on an in-flight mismatch, and conservatively
+        multiplies cancellation latency by K when multiple requests must be
+        torn down. Enumerating all widths handles non-monotone utilities; the
+        resulting choice is optimal only for this stated point-estimate
+        objective, not for the unknown real latency/resource distribution.
         """
         if not 1 <= max_branches <= 16:
             raise ValueError("max_branches must be between 1 and 16")
         scalar_values = (
-            compute_weight_ms_per_unit, contention_alpha, selection_overhead_ms, probability_risk_z
+            compute_weight_ms_per_unit, contention_alpha, selection_overhead_ms,
+            probability_failure_delta,
         )
         if any(not math.isfinite(value) or value < 0 for value in scalar_values):
-            raise ValueError("compute weight and contention_alpha must be finite and non-negative")
+            raise ValueError("cost, contention, selection, and delta values must be finite and non-negative")
+        if not 0 < probability_failure_delta < 1:
+            raise ValueError("probability_failure_delta must be strictly between 0 and 1")
         tool, prediction, continuation, correction, cancellation = self._estimates(tool_name)
         baseline = tool + continuation
         routed_baseline = baseline + selection_overhead_ms
@@ -276,9 +284,13 @@ class AdaptiveSpeculationGate:
                           / (posterior_concentration + 1))
                 if posterior_concentration is not None else None
             )
+            cantelli_deviation = (
+                posterior_std * math.sqrt((1 - probability_failure_delta) / probability_failure_delta)
+                if posterior_std is not None else None
+            )
             risk_adjusted_probability = (
-                max(0.0, cumulative_probability - probability_risk_z * posterior_std)
-                if posterior_std is not None else cumulative_probability
+                max(0.0, cumulative_probability - cantelli_deviation)
+                if cantelli_deviation is not None else cumulative_probability
             )
             contention = 1 + contention_alpha * (width - 1)
             candidate_duration = prediction + contention * continuation

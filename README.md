@@ -8,7 +8,7 @@
 
 `spec-agent` is an experimental runtime that races real tool execution against one or more predicted observations. Candidate continuations are launched only after predictions exist; once the real observation is available, losing local tasks are cancelled and the matching branch is retained, or corrected reasoning runs on the real result. Local asyncio cancellation does not prove provider-side inference stopped. A verified hit can reduce critical-path wait in favorable conditions; this does not imply that the GPU would otherwise be idle or guarantee task-level speedup.
 
-> **Honest scope:** this repository includes real subprocess benchmarks and an opt-in live-model pipeline runner. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in trace is a tool-only measurement from one environment. An experimental Dirichlet-categorical predictor learns from actual observations only when supplied a caller-defined file fingerprint; the warm exact-output cache is separate. The runtime snapshots Python history; it does not implement provider KV-cache rollback or transactional filesystem rollback.
+> **Honest scope:** this repository includes real subprocess benchmarks and an opt-in live-model pipeline runner. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in trace is a tool-only measurement from one environment. An experimental Dirichlet-categorical predictor learns from actual observations only when supplied a caller-defined file fingerprint; the warm exact-output cache is separate. The runtime snapshots Python history; it does not implement automatic provider KV-cache rollback or engine-integrated transactional filesystem rollback. Optional generic control-plane hooks send caller-configured save/abort/restore requests, and tool helpers can check Git-visible read-only integrity or run a disposable workspace copy; neither is a provider guarantee or an OS security sandbox.
 
 ## How it works
 
@@ -47,6 +47,14 @@ Optional extras:
 pip install -e '.[openai]'      # Async OpenAI-compatible client
 pip install -e '.[benchmark]'   # matplotlib charts
 ```
+
+## Experimental safety and backend hooks
+
+`SubprocessTool(..., read_only_tools={...})` hashes tracked and non-ignored untracked Git-visible files before and after declared read-only commands. It raises `ReadOnlyViolationError` after detecting a change; it does not prevent the write or undo it. Cache/build paths are excluded by default and may be customized with `WorkspaceIntegrityGuard`.
+
+`WorkspaceSandbox(root)` creates a disposable copy, discards it on exit by default, and only synchronizes file changes when `sandbox.publish()` is called explicitly. `IsolatedToolRunner` provides the same behavior for registered subprocess builders; names in `publish_on_success` sync changes after an exit-code-zero command. This file sync is not a Git commit and is not globally atomic. The sandbox excludes `.git`, configured ephemeral paths, and unsafe outward symlinks; processes still run as the caller and are not isolated from the network, home directory, or other OS resources.
+
+For supported deployments, `HttpBackendLifecycleHook` can POST a generic snapshot, abort, and restore contract to configured local control-plane endpoints. `OpenAICompatibleTarget(..., backend_lifecycle_hook=...)` sends an abort request when a streamed task is cancelled and a request ID was exposed by the stream (default extraction uses the chunk `id`; configure `request_id_extractor` if the backend uses a different identifier). Snapshot/restore are explicit caller operations. HTTP success proves only endpoint acknowledgement, not that GPU work stopped or KV state was restored; validate endpoint semantics for each server/version. See [`docs/ROADMAP_V5.md`](docs/ROADMAP_V5.md) for remaining integration gates.
 
 ## Run a real benchmark
 

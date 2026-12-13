@@ -4,6 +4,7 @@ import asyncio
 import json
 
 from spec_agent.core.engine import SpeculativeAgentEngine
+from spec_agent.models.backend_control import HttpBackendLifecycleHook
 from spec_agent.models.local_vllm import OpenAICompatibleTarget
 
 
@@ -90,6 +91,7 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
         candidate_chunk_received = asyncio.Event()
         disconnect_seen = asyncio.Event()
         requests: list[dict] = []
+        control_calls: list[tuple[str, dict]] = []
 
         async def send_event(writer: asyncio.StreamWriter, event: object) -> None:
             payload = "[DONE]" if event == "[DONE]" else json.dumps(event)
@@ -100,6 +102,7 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
             try:
                 request_line = await reader.readline()
                 assert request_line.startswith(b"POST ")
+                request_path = request_line.decode().split()[1]
                 headers: dict[str, str] = {}
                 while True:
                     line = await reader.readline()
@@ -109,6 +112,17 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
                     headers[key.lower()] = value.strip()
                 body = await reader.readexactly(int(headers["content-length"]))
                 request = json.loads(body)
+                if request_path.startswith("/control/"):
+                    control_calls.append((request_path, request))
+                    response = {"snapshot_id": "snapshot-1"} if request_path == "/control/snapshot" else {}
+                    response_body = json.dumps(response).encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(response_body)}\r\nConnection: close\r\n\r\n".encode()
+                        + response_body
+                    )
+                    await writer.drain()
+                    return
                 requests.append(request)
                 writer.write(
                     b"HTTP/1.1 200 OK\r\n"
@@ -153,6 +167,7 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
                     tool_output = messages[-1]["content"]
                     if tool_output == "prediction":
                         await send_event(writer, {
+                            "id": "candidate-request",
                             "choices": [{"index": 0, "delta": {"content": "candidate"}, "finish_reason": None}]
                         })
                         # The test succeeds only if closing the client stream
@@ -184,8 +199,13 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
         client = type("Client", (), {})()
         client.chat = type("Chat", (), {})()
         client.chat.completions = LocalCompletions(port, candidate_chunk_received)
+        lifecycle = HttpBackendLifecycleHook(f"http://127.0.0.1:{port}")
         target = OpenAICompatibleTarget(
-            client, "loopback-test", streaming=True, include_stream_usage=True
+            client,
+            "loopback-test",
+            streaming=True,
+            include_stream_usage=True,
+            backend_lifecycle_hook=lifecycle,
         )
 
         async def world(_call, _history):
@@ -200,9 +220,11 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
 
         engine = SpeculativeAgentEngine(target, world)
         try:
+            snapshot_id = await lifecycle.on_fork_snapshot()
             history, _elapsed, verified = await asyncio.wait_for(
                 engine.execute_step_speculative([], real_tool), timeout=5
             )
+            await lifecycle.on_rollback_restore(snapshot_id)
             assert not verified
             assert disconnect_seen.is_set()
             assert history[-1]["content"] == "corrected"
@@ -212,12 +234,19 @@ def test_preemptive_miss_closes_real_loopback_sse_stream():
             assert cancelled[0]["chunks_with_output"] == 1
             assert cancelled[0]["emitted_chunks_before_cancel"] == 1
             assert cancelled[0]["stream_close_completed"] is True
+            assert cancelled[0]["request_id"] == "candidate-request"
+            assert cancelled[0]["control_plane_abort_requested"] is True
             assert cancelled[0]["ttft_ms"] is not None
             assert "completion_tokens" not in cancelled[0]
             completed = [row for row in target.usage_records if not row.get("cancelled")]
             assert completed[0]["completion_tokens"] == 4
             assert completed[-1]["completion_tokens"] == 3
             assert len(requests) == 3  # initial tool call, cancelled candidate, correction
+            assert control_calls == [
+                ("/control/snapshot", {"action": "save"}),
+                ("/control/abort", {"request_id": "candidate-request"}),
+                ("/control/restore", {"snapshot_id": "snapshot-1"}),
+            ]
         finally:
             server.close()
             await server.wait_closed()

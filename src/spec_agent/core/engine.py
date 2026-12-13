@@ -81,6 +81,7 @@ class SpeculativeAgentEngine:
         adaptive_compute_units_per_branch: Sequence[float] | None = None,
         adaptive_compute_weight_ms_per_unit: float = 0.0,
         adaptive_contention_alpha: float = 0.1,
+        adaptive_probability_failure_delta: float = 0.05,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -100,6 +101,11 @@ class SpeculativeAgentEngine:
             raise ValueError("adaptive compute weight must be finite and non-negative")
         if adaptive_contention_alpha < 0 or not math.isfinite(adaptive_contention_alpha):
             raise ValueError("adaptive contention alpha must be finite and non-negative")
+        if (
+            not math.isfinite(adaptive_probability_failure_delta)
+            or not 0 < adaptive_probability_failure_delta < 1
+        ):
+            raise ValueError("adaptive probability failure delta must be between zero and one")
         if adaptive_compute_weight_ms_per_unit > 0 and adaptive_compute_units_per_branch is None:
             raise ValueError("positive adaptive compute weight requires per-branch compute units")
         if adaptive_compute_units_per_branch is not None:
@@ -114,6 +120,7 @@ class SpeculativeAgentEngine:
         )
         self.adaptive_compute_weight_ms_per_unit = adaptive_compute_weight_ms_per_unit
         self.adaptive_contention_alpha = adaptive_contention_alpha
+        self.adaptive_probability_failure_delta = adaptive_probability_failure_delta
         self.last_step_metrics: dict[str, Any] = {}
         self._predictor_observation_error: str | None = None
 
@@ -214,6 +221,7 @@ class SpeculativeAgentEngine:
                     compute_weight_ms_per_unit=self.adaptive_compute_weight_ms_per_unit,
                     contention_alpha=self.adaptive_contention_alpha,
                     selection_overhead_ms=branch_selection_ms,
+                    probability_failure_delta=self.adaptive_probability_failure_delta,
                 )
                 selected_width = decision.branch_width
                 if selected_width:

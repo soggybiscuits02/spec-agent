@@ -8,7 +8,9 @@
 - Bounded outcome trees: a predictor may implement `predict_outcomes(call, history, top_k)` and return `OutcomePrediction` values. The engine deduplicates identical target observations, concurrently continues at most the configured candidates, retains a matching branch, and corrects if no candidate matches. The OpenAI-compatible adapter can request a JSON outcome list for K>1, but the model-reported probabilities are uncalibrated. `choose_branch_width` enumerates point-estimated K objectives for Bayesian posteriors when caller-provided compute-unit estimates are supplied; otherwise adaptive width is capped at K=1.
 - Online categorical baseline: `BayesianOutcomeModel` observes actual outputs, uses a Dirichlet posterior over observed outputs plus an unknown category, and abstains on a cold/unsafe context. `WorkspaceFingerprint` hashes caller-declared files and evicts the previous contextual support when those files change.
 - Live pipeline harness: `benchmarks/benchmark_pipeline.py` exercises real model endpoints and real repository tools in sequential, speculative, and adaptive modes. It includes branch and cancellation telemetry and has no artificial sleeps. It has **not** been run here because no endpoint/model credentials are configured.
-- Formal timing model updated to reject the claim that preemptive misses can never be slower than sequential execution.
+- Formal timing model updated to reject the claim that preemptive misses can never be slower than sequential execution. The width selector now uses a one-sided Cantelli posterior lower bound when shared Dirichlet concentration is available; this is conditional on the stated posterior and does not establish frequentist calibration.
+- Optional lifecycle/control-plane interface: configurable HTTP snapshot/abort/restore operations, with stream-cancellation abort requests when an SSE chunk exposes a request ID. The loopback test verifies only local request delivery, not backend scheduler/KV behavior.
+- Optional workspace protections: Git-visible before/after checks for declared read-only subprocesses and a disposable directory-copy runner with explicit publish/discard. These are post-hoc detection and best-effort file sync, not an OS sandbox or globally atomic transaction.
 
 These are API and algorithm increments—not a mathematical breakthrough or a validated production system. Unit-test fakes establish control-flow behavior only, not performance.
 
@@ -16,7 +18,7 @@ These are API and algorithm increments—not a mathematical breakthrough or a va
 
 Before adopting in a service:
 
-1. Test actual client disconnect/stream abort behavior against each supported provider; measure both local cancellation latency and server-side generation/token accounting. Do not equate `Task.cancel()` with remote cancellation.
+1. Validate the optional control-plane adapter against each exact supported server/version; measure client disconnect, abort acknowledgement, scheduler cancellation, KV-slot ownership/restore, and token accounting independently. The generic HTTP hook and localhost request test are plumbing, not a server integration. Do not equate `Task.cancel()` or HTTP success with remote cancellation.
 2. Add structured per-request traces, deadlines, cancellation-safe cleanup, bounded concurrency, error taxonomy, and shutdown semantics.
 3. Run the real pipeline on representative tool/model tasks with enough repetitions for paired confidence intervals, p50/p95/p99, miss-conditioned latency, tokens/cost, and task-quality comparisons. Keep a sequential baseline and report all misses.
 4. Stress tests should include predictor errors, tool timeouts, model timeouts, caller cancellation, simultaneous completion races, and process shutdown.
@@ -31,7 +33,7 @@ The current tree is bounded by `max_speculative_branches`. The OpenAI-compatible
 
 ## v3: mutation safety and isolation
 
-The runtime still executes a real tool once and only rolls back conversation history. It does not roll back filesystem/network/DB effects. Do not enable speculative follow-up mutations in a shared workspace. Build a separate, capability-limited executor with isolated per-run workspaces, read/write/network policies, resource quotas, process-tree kill, audit logs, and explicit commit/discard semantics. Prefer disposable container/worktree isolation initially; Git worktree snapshots are not by themselves an atomic rollback for external state or concurrent writers. OverlayFS/CoW behavior is platform-specific and must be tested, not advertised as O(1) or <2 ms by assumption.
+The runtime still executes a real tool once and only rolls back conversation history; it does not automatically wrap engine steps in filesystem transactions or undo filesystem/network/DB effects. New `WorkspaceIntegrityGuard` checks declared read-only subprocesses after execution, and `WorkspaceSandbox`/`IsolatedToolRunner` run in disposable copies with explicit opt-in file sync. These helpers are not an OS security boundary, do not constrain network/home access, and multi-file publish is not crash-atomic. Do not enable speculative follow-up mutations in a shared workspace based on these helpers alone. Production work still needs capability-limited execution, read/write/network policies, resource quotas, process-tree kill, audit logs, concurrent-writer protection, and crash-recovery tests. Do not advertise overlay/CoW complexity without measurements.
 
 **Exit gate:** adversarial escape tests, crash recovery, concurrent writer tests, and documented limitations for non-filesystem side effects.
 
@@ -39,7 +41,7 @@ The runtime still executes a real tool once and only rolls back conversation his
 
 The target adapter now has opt-in SSE streaming, explicit stream closure on cancellation, TTFT/chunk telemetry, and a local loopback test that verifies the test server sees disconnect. Provider behavior is not established by that local transport test. The adapter still buffers complete tool-call arguments and dispatches no tool before the message is complete; the world-model request/response path remains non-streaming. Further work needs provider-specific parser contracts, schema/size limits, backpressure, cancellation acknowledgement/accounting, and compatibility tests. Any early dispatch must wait for syntactically complete, authorized arguments and be measured against complete-message parsing.
 
-Native vLLM/SGLang/llama.cpp integrations require version-pinned APIs, cache ownership/isolation, branch lifecycle, eviction behavior, and provider-side metrics. Prefix-cache counters are not KV rollback. Do not promise pointer-reset complexity until an engine API and implementation have been verified.
+A generic `BackendLifecycleHook` and configurable HTTP adapter now send snapshot/abort/restore requests, but there is no version-pinned native vLLM/SGLang/llama.cpp integration, automatic engine snapshot/restore, cache ownership/isolation, branch lifecycle, or provider-side measurement. Verify each backend endpoint, request-ID mapping, KV-slot semantics, and eviction behavior against its exact version. Prefix-cache counters are not KV rollback. Do not promise deterministic GPU cancellation or pointer-reset complexity until an engine API and implementation have been verified.
 
 **Exit gate:** provider compatibility matrix and integration tests against supported engine versions; correct behavior when cache reuse or cancellation is unavailable.
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from spec_agent.core.engine import ToolCall
+from spec_agent.tools.workspace import WorkspaceIntegrityGuard
 
 CommandBuilder = Callable[[dict[str, Any]], Sequence[str]]
 
@@ -41,7 +42,9 @@ class SubprocessTool:
     """Execute only commands produced by explicitly registered builders.
 
     No shell is invoked. Each builder is trusted application code and should
-    validate its arguments and construct a fixed, safe argv vector.
+    validate its arguments and construct a fixed, safe argv vector. Tools
+    listed in ``read_only_tools`` receive a before/after Git-visible workspace
+    integrity check; this is detection, not OS-level write prevention.
     """
 
     def __init__(
@@ -51,6 +54,8 @@ class SubprocessTool:
         cwd: str | Path,
         timeout_seconds: float = 30.0,
         max_output_bytes: int = 1_000_000,
+        read_only_tools: Sequence[str] = (),
+        integrity_guard: WorkspaceIntegrityGuard | None = None,
     ) -> None:
         if timeout_seconds <= 0 or max_output_bytes <= 0:
             raise ValueError("timeout and output limit must be positive")
@@ -58,6 +63,13 @@ class SubprocessTool:
         self.cwd = Path(cwd).resolve()
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = max_output_bytes
+        self.read_only_tools = frozenset(read_only_tools)
+        unknown = self.read_only_tools - self.command_builders.keys()
+        if unknown:
+            raise ValueError(f"read_only_tools includes unknown tools: {sorted(unknown)}")
+        self.integrity_guard = integrity_guard or WorkspaceIntegrityGuard(self.cwd)
+        if self.integrity_guard.root != self.cwd:
+            raise ValueError("integrity guard root must match subprocess cwd")
 
     async def __call__(self, tool_call: ToolCall) -> str:
         try:
@@ -68,6 +80,14 @@ class SubprocessTool:
         if not argv or any(not isinstance(part, str) or not part for part in argv):
             raise ValueError(f"builder for {tool_call.name!r} must return non-empty string argv")
 
+        before = self.integrity_guard.fingerprint() if tool_call.name in self.read_only_tools else None
+        try:
+            return await self._execute(argv)
+        finally:
+            if before is not None:
+                self.integrity_guard.verify_unchanged(before)
+
+    async def _execute(self, argv: tuple[str, ...]) -> str:
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:

@@ -61,6 +61,18 @@ This value is strictly positive iff `E+R-A > O+(1-p)B`, the break-even inequalit
 
 **Proof.** The function parses the envelope and tests `exit_code != 0` before locating or rewriting a summary line. On that branch it returns the original `output` object directly. If the envelope is malformed, it also returns the input unchanged. Therefore the built-in transform does not strip or rewrite failure output. The live ASV extractor places nonzero-exit output in its raw-output payload. This is an implementation property of the bundled pytest transform; arbitrary caller-supplied extractors have no such guarantee. ∎
 
+## Lemma 9 — Cantelli lower bound for cumulative Dirichlet mass
+
+**Claim.** Let the cumulative probability of the selected mutually exclusive outcomes be a random variable `P` under the supplied Dirichlet posterior, with mean `μ` and variance `σ²`. For `δ∈(0,1)`, define
+
+\[
+L=\max\left(0,\mu-\sigma\sqrt{\frac{1-\delta}{\delta}}\right).
+\]
+
+Then `Pr(P ≥ L) ≥ 1−δ` under that posterior, and `L∈[0,1]`.
+
+**Proof.** Cantelli's one-sided inequality states that for any `a>0`, `Pr(P−μ≤−a)≤σ²/(σ²+a²)`. Set `a=σ√((1−δ)/δ)` when `σ>0`; substitution gives the upper bound `δ`, hence `Pr(P≥μ−a)≥1−δ`. Since `P` is a probability, `P≥0`; replacing a negative `μ−a` by zero cannot reduce the event probability. Also `L≤μ≤1` and `L≥0`, so `L∈[0,1]`. If `σ=0`, `P=μ` almost surely and the result holds directly. For Dirichlet categories aggregated into the selected set, `μ=P_K` and `σ²=P_K(1−P_K)/(α_0+1)`. This is a posterior probability statement conditional on the assumed Dirichlet distribution; it is not a frequentist coverage or empirical calibration guarantee. ∎
+
 ## Corollary — Conditional accepted continuation identity
 
 Suppose the exact-mode verifier accepts, or ASV extracts equal states; the target is deterministic and stateless with respect to hidden state; and both candidate and sequential calls receive the same complete history and model configuration. Under exact mode, Lemma 5 gives identical tool strings. Under ASV, Lemma 7 gives identical canonical observations. The target therefore receives identical prompts and defines the same next-token distribution; a deterministic decoder returns the same continuation. This is input/distribution invariance, not proof that the abstraction preserved all task-relevant information or task reward.

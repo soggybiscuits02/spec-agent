@@ -61,6 +61,24 @@ def test_width_selector_stays_single_branch_without_compute_estimates():
     assert decision.branch_width == 1
 
 
+def test_cantelli_bound_is_bounded_at_probability_edges_and_rejects_bad_delta():
+    gate = configured_gate()
+    for probability in (0.0, 1.0):
+        outcome = OutcomePrediction(
+            f"edge-{probability}", probability,
+            posterior_variance=0.0, posterior_concentration=2.0,
+        )
+        decision = gate.choose_branch_width(
+            "pytest_suite", [outcome], max_branches=1, probability_failure_delta=0.05
+        )
+        assert 0.0 <= decision.estimated_hit_rate <= 1.0
+        assert decision.estimated_hit_rate == probability
+    with pytest.raises(ValueError, match="strictly between"):
+        gate.choose_branch_width(
+            "pytest_suite", [], max_branches=1, probability_failure_delta=0.0
+        )
+
+
 def test_width_selector_requires_cost_units_for_positive_compute_weight():
     with pytest.raises(ValueError, match="requires per-branch"):
         configured_gate().choose_branch_width(
@@ -116,7 +134,9 @@ def test_adaptive_engine_uses_bayesian_posterior_to_select_two_branches():
         assert decision.posterior_hit_mean == pytest.approx(0.95)
         posterior_std = (0.95 * 0.05 / 21) ** 0.5
         assert decision.posterior_hit_std == pytest.approx(posterior_std)
-        assert decision.estimated_hit_rate == pytest.approx(0.95 - posterior_std)
+        cantelli_lcb = max(0.0, 0.95 - posterior_std * ((1 - 0.05) / 0.05) ** 0.5)
+        assert decision.estimated_hit_rate == pytest.approx(cantelli_lcb)
+        assert 0 <= decision.estimated_hit_rate <= 1
         assert verified is True
         assert engine.last_step_metrics["branch_count"] == 2
         assert history[-1]["content"] == "continue:fail"
