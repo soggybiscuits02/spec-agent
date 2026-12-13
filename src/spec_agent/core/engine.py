@@ -8,7 +8,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, TypeAlias
 
-from .memory import SpeculativeMemory
+from .gate import AdaptiveSpeculationGate, GateDecision
+from .memory import HistoryTransaction, SpeculativeMemory
 from .verifier import VerificationGate, VerificationMode
 
 History: TypeAlias = list[dict[str, Any]]
@@ -23,8 +24,8 @@ class ToolCall:
     arguments: dict[str, Any]
 
     def __post_init__(self) -> None:
-        if not self.name:
-            raise ValueError("tool call name must not be empty")
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("tool call name must be a non-empty string")
         if not isinstance(self.arguments, dict):
             raise TypeError("tool call arguments must be a dictionary")
 
@@ -32,8 +33,18 @@ class ToolCall:
         return {"name": self.name, "arguments": deepcopy(self.arguments)}
 
 
+@dataclass(frozen=True)
+class _SpeculationOutcome:
+    history: History
+    verified: bool
+    tool_latency_ms: float
+    prediction_latency_ms: float | None
+    continuation_latency_ms: float | None
+    rollback_latency_ms: float | None
+
+
 class SpeculativeAgentEngine:
-    """Run an agent tool step sequentially or with speculative continuation.
+    """Run an agent tool step sequentially, speculatively, or adaptively.
 
     The world model predicts the tool response; only the real tool executor
     interacts with the environment. Callers should only speculate across tools
@@ -51,6 +62,7 @@ class SpeculativeAgentEngine:
         verifier: VerificationGate | None = None,
         semantic_verifier: Callable[[str, str], bool] | None = None,
         memory: SpeculativeMemory | None = None,
+        adaptive_gate: AdaptiveSpeculationGate | None = None,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -58,33 +70,99 @@ class SpeculativeAgentEngine:
         self.verifier = verifier or VerificationGate()
         self.semantic_verifier = semantic_verifier
         self.memory = memory or SpeculativeMemory()
+        self.adaptive_gate = adaptive_gate
 
-    async def execute_step_sequential(self, history: History, tool_executor: ToolExecutor) -> tuple[History, float]:
-        """Baseline: generate call, await tool, then reason over its real output."""
+    async def execute_step_sequential(
+        self, history: History, tool_executor: ToolExecutor
+    ) -> tuple[History, float]:
+        """Baseline: generate call, await tool, then reason on its real output."""
         started = time.perf_counter()
-        original = deepcopy(history)
-        call = self._tool_call(await self.target_llm(deepcopy(original)))
-        output = await tool_executor(call)
-        updated = self._with_tool_result(original, call, output)
-        thought = await self.target_llm(deepcopy(updated))
-        updated.append({"role": "assistant", "content": self._content(thought)})
+        snapshot = deepcopy(history)
+        call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
+        updated, _tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
         return updated, time.perf_counter() - started
 
     async def execute_step_speculative(
         self, history: History, tool_executor: ToolExecutor
     ) -> tuple[History, float, bool]:
-        """Predict the tool output and overlap target reasoning with real I/O.
+        """Overlap prediction and target continuation with the real tool call.
 
-        On verification failure (or a speculative-model failure), reasoning is
-        recomputed from the real output. Exceptions from the real tool or target
-        are propagated to the caller.
+        A predictor failure or verification miss discards the candidate and
+        recomputes from the real output. Real tool and target errors propagate.
         """
         started = time.perf_counter()
         transaction = self.memory.begin(history)
         snapshot = transaction.snapshot
         call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
+        outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
+        return outcome.history, time.perf_counter() - started, outcome.verified
 
-        real_task = asyncio.create_task(tool_executor(call))
+    async def execute_step_adaptive(
+        self,
+        history: History,
+        tool_executor: ToolExecutor,
+        *,
+        gate: AdaptiveSpeculationGate | None = None,
+    ) -> tuple[History, float, bool | None, GateDecision]:
+        """Choose the sequential fast path or STE from online cost estimates.
+
+        ``verified`` is ``None`` when the gate bypasses speculation. The target
+        model generates the tool call once; routing occurs after its tool name
+        is known. A gate can be passed per invocation or at engine construction.
+        """
+        selected_gate = gate or self.adaptive_gate
+        if selected_gate is None:
+            raise ValueError("execute_step_adaptive requires an AdaptiveSpeculationGate")
+
+        started = time.perf_counter()
+        snapshot = deepcopy(history)
+        call = self._tool_call(await self.target_llm(deepcopy(snapshot)))
+        decision = selected_gate.evaluate(call.name)
+        if not decision.should_speculate:
+            updated, tool_latency_ms = await self._continue_sequential(snapshot, call, tool_executor)
+            selected_gate.record_tool_latency(call.name, tool_latency_ms)
+            return updated, time.perf_counter() - started, None, decision
+
+        transaction = self.memory.begin(snapshot)
+        outcome = await self._continue_speculative(snapshot, call, tool_executor, transaction)
+        selected_gate.record_telemetry(
+            call.name,
+            tool_latency_ms=outcome.tool_latency_ms,
+            verified=outcome.verified,
+            prediction_latency_ms=outcome.prediction_latency_ms,
+            continuation_latency_ms=outcome.continuation_latency_ms,
+            rollback_latency_ms=outcome.rollback_latency_ms,
+        )
+        return outcome.history, time.perf_counter() - started, outcome.verified, decision
+
+    async def _continue_sequential(
+        self, snapshot: History, call: ToolCall, tool_executor: ToolExecutor
+    ) -> tuple[History, float]:
+        tool_started = time.perf_counter()
+        real_output = await tool_executor(call)
+        if not isinstance(real_output, str):
+            raise TypeError("tool executor must return a string")
+        tool_latency_ms = (time.perf_counter() - tool_started) * 1000
+        updated = self._with_tool_result(snapshot, call, real_output)
+        thought = await self.target_llm(deepcopy(updated))
+        updated.append({"role": "assistant", "content": self._content(thought)})
+        return updated, tool_latency_ms
+
+    async def _continue_speculative(
+        self,
+        snapshot: History,
+        call: ToolCall,
+        tool_executor: ToolExecutor,
+        transaction: HistoryTransaction,
+    ) -> _SpeculationOutcome:
+        async def timed_tool() -> tuple[str, float]:
+            tool_started = time.perf_counter()
+            output = await tool_executor(call)
+            if not isinstance(output, str):
+                raise TypeError("tool executor must return a string")
+            return output, (time.perf_counter() - tool_started) * 1000
+
+        real_task = asyncio.create_task(timed_tool())
         speculation_task = asyncio.create_task(self._speculative_continuation(call, snapshot))
         try:
             done, _ = await asyncio.wait(
@@ -108,11 +186,15 @@ class SpeculativeAgentEngine:
             self.memory.rollback(transaction)
             raise real_result
 
-        real_output = real_result
+        real_output, tool_latency_ms = real_result
+        speculative_output: str | None = None
+        speculative_thought: Mapping[str, Any] | None = None
+        prediction_ms: float | None = None
+        continuation_ms: float | None = None
         if isinstance(speculative_result, BaseException):
             accepted = False
         else:
-            speculative_output, speculative_thought = speculative_result
+            speculative_output, speculative_thought, prediction_ms, continuation_ms = speculative_result
             accepted = self.verifier.verify(
                 speculative_output,
                 real_output,
@@ -124,21 +206,33 @@ class SpeculativeAgentEngine:
             committed = self._with_tool_result(snapshot, call, speculative_output)
             committed.append({"role": "assistant", "content": self._content(speculative_thought)})
             self.memory.commit(transaction)
-            return committed, time.perf_counter() - started, True
+            return _SpeculationOutcome(
+                committed, True, tool_latency_ms, prediction_ms, continuation_ms, None
+            )
 
+        rollback_started = time.perf_counter()
         rollback = self.memory.rollback(transaction)
         corrected = self._with_tool_result(rollback, call, real_output)
         corrected_thought = await self.target_llm(deepcopy(corrected))
         corrected.append({"role": "assistant", "content": self._content(corrected_thought)})
-        return corrected, time.perf_counter() - started, False
+        rollback_ms = (time.perf_counter() - rollback_started) * 1000
+        return _SpeculationOutcome(
+            corrected, False, tool_latency_ms, prediction_ms, continuation_ms, rollback_ms
+        )
 
     async def _speculative_continuation(
         self, call: ToolCall, snapshot: History
-    ) -> tuple[str, Mapping[str, Any]]:
+    ) -> tuple[str, Mapping[str, Any], float, float]:
+        prediction_started = time.perf_counter()
         predicted_output = await self.world_model(call, deepcopy(snapshot))
+        if not isinstance(predicted_output, str):
+            raise TypeError("world model must return a string")
+        prediction_ms = (time.perf_counter() - prediction_started) * 1000
         speculative_history = self._with_tool_result(snapshot, call, predicted_output)
+        continuation_started = time.perf_counter()
         thought = await self.target_llm(deepcopy(speculative_history))
-        return predicted_output, thought
+        continuation_ms = (time.perf_counter() - continuation_started) * 1000
+        return predicted_output, thought, prediction_ms, continuation_ms
 
     @staticmethod
     def _tool_call(response: Mapping[str, Any]) -> ToolCall:

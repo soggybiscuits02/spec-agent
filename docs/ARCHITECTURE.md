@@ -20,10 +20,11 @@
 
 ## Components
 
-- `core.engine`: asynchronous orchestration and sequential baseline.
+- `core.engine`: asynchronous orchestration, sequential baseline, and adaptive routing entry point.
+- `core.gate`: online per-tool expected-cost gate with sequential fast path and latency/hit-rate telemetry.
 - `core.verifier`: byte-exact, parsed-JSON, prefix, and opt-in caller-defined semantic checks.
 - `core.memory`: isolated history snapshots with one-shot transaction state. Provider KV-cache state is not included.
-- `models.local_vllm`: async OpenAI-compatible target and world-model adapters. These depend on the optional OpenAI SDK and support compatible local vLLM endpoints.
+- `models.local_vllm`: async OpenAI-compatible target and world-model adapters. These depend on the optional OpenAI SDK, support compatible local vLLM endpoints, and retain optional provider token/cache counters when returned. Counters are telemetry, not cache correctness proofs.
 - `tools.subprocess`: guarded subprocess execution. Only named, application-registered command builders can execute; there is no shell interpolation.
 - `tools.output_cache`: exact replay world model useful for a warm-cache upper-bound measurement. It is not a learned predictor.
 

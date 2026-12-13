@@ -58,9 +58,9 @@ python benchmarks/benchmark_real_tools.py \
   --output benchmarks/results/real_tool_benchmark.json
 ```
 
-This runs real `git` and `find` subprocesses in the current checkout, measures wall time without injecting delay, and compares sequential tool execution with tool execution overlapped with an exact-output cache lookup. The cache is primed from a previous **real command result**. This is a tool-only replay upper bound, not an end-to-end agent or learned-prediction benchmark. Raw samples, command arguments, output hashes, and environment details are written to JSON; a Markdown summary is written beside it.
+This runs real `git`, `find`, and `pytest -q` subprocesses in the current checkout, measures wall time without injecting delay, and compares sequential tool execution with real tool execution overlapped with an exact-output cache lookup. The cache is primed from a previous **real command result**. Pytest results are also compared with a deliberately limited semantic rule (successful exit plus identical outcome counts; elapsed-time text is ignored). This is a tool-only replay benchmark, not an end-to-end agent or learned-prediction benchmark. Raw samples, command arguments, output hashes, exact/semantic matches, and environment details are written to JSON; a Markdown summary is written beside it.
 
-A run captured in this repository is available at [`benchmarks/results/real_tool_benchmark_2026-12-13.md`](benchmarks/results/real_tool_benchmark_2026-12-13.md), with raw measurements in the paired JSON file. Timings are environment-specific and should be regenerated on the machine being evaluated.
+A run captured in this repository is available at [`benchmarks/results/real_tool_benchmark_2026-12-13.md`](benchmarks/results/real_tool_benchmark_2026-12-13.md), with raw measurements in the paired JSON file. In that run, `pytest_suite` took 248.324 ms sequentially versus 246.707 ms with the cache lookup overlapped; exact output matched 4/10 times, while the narrow test-outcome comparator matched 10/10. The local metadata commands took about 1.6–2.3 ms. These ten-run medians have no confidence intervals, and the small differences should be treated as process noise, not a measured speedup. These figures demonstrate the fast-tool overhead and the effect of ignoring pytest duration text—not an end-to-end STE speedup. Timings are environment-specific and should be regenerated on the machine being evaluated.
 
 ### Full live-model benchmark
 
@@ -75,7 +75,7 @@ export SPEC_AGENT_WORLD_MODEL=your-world-model
 python benchmarks/run_agent_benchmark.py --steps 10
 ```
 
-The script runs real model requests and a fixed allowlist of read-only repository commands in sequential and STE modes. It writes one JSON trace with per-step timing and verification results. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
+The script runs real model requests and a fixed allowlist of repository commands in sequential, always-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled, and writes per-step timing, routing, verification, and available provider-usage counters to JSON. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
 
 Benchmark methods, limitations, and reporting expectations are documented in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
 
@@ -123,29 +123,48 @@ The sample uses a prior real command response to make the prediction source expl
 
 The history transaction deep-copies Python message state and enforces one-shot commit/rollback. For a miss, the engine restores the original history branch and invokes the target with the real tool output. Actual KV-cache transactions need provider-specific branch isolation, restore, cancellation, and concurrency tests; they are not implemented here.
 
+Some serving engines may automatically reuse an identical token prefix, but that cache is server-managed and may be evicted or unavailable across replicas. The OpenAI-compatible adapters retain cached-prompt-token counters when the provider returns them. Such counters are diagnostic telemetry, not proof of a pinned fork point, hardware rollback, or `O(|O_real|)` correction cost. See the [formal cache discussion](docs/FORMAL_MODEL.md#6-prefix-caching-is-not-kv-rollback).
+
+### Adaptive fast path
+
+`AdaptiveSpeculationGate` estimates per-tool latency, predictor and continuation time, acceptance rate, rollback cost, verification time, and scheduling overhead. `execute_step_adaptive()` routes to the sequential path when estimated expected saving is non-positive or confidence is below the configured minimum. It returns `verified=None` when it bypasses speculation and records real telemetry for future decisions. The default cold-start profile skips known-fast repository commands; other tools use configurable estimates. These estimates are heuristics, not a universal `20ms`/`100ms` cutoff or statistical guarantee.
+
+```python
+from spec_agent import AdaptiveSpeculationGate, SpeculativeAgentEngine
+
+gate = AdaptiveSpeculationGate(
+    expected_tool_latencies_ms={"pytest_suite": 800.0},
+    prediction_latency_ms=20.0,
+    continuation_latency_ms=400.0,
+)
+engine = SpeculativeAgentEngine(target, world_model, adaptive_gate=gate)
+history, elapsed, verified, decision = await engine.execute_step_adaptive(history, executor)
+print(decision.reason, decision.expected_saving_ms, verified)
+```
+
 ## Latency model
 
-Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` world-model latency, and `T_r` target continuation latency. Ignoring orchestration overhead:
+Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` world-model latency, `T_r` target continuation latency, `T_v` verification/commit overhead, `T_oh` scheduling overhead, and `T_rb` extra corrective work on a miss. Define `A=max(T_e,T_s+T_{r,hat})`:
 
 \[
-T_{seq}=T_c+T_e+T_r,
-\qquad
-T_{hit}=T_c+\max(T_e,T_s+T_{r,hat})+T_v,
+T_{seq}=T_c+T_e+T_r,\qquad
+T_{hit}=T_c+A+T_v+T_{oh},\qquad
+T_{miss}=T_c+A+T_v+T_{oh}+T_{rb}.
 \]
 
-where `T_v` is verification/commit overhead. A miss additionally pays for corrected reasoning:
+For fixed point estimates and acceptance probability `p`, the adaptive gate's break-even condition is
 
 \[
-T_{miss}=T_c+\max(T_e,T_s+T_{r,hat})+T_v+T_r.
+T_e+T_r-A > T_v+T_{oh}+(1-p)T_{rb}.
 \]
 
-These equations assume ideal overlap and omit queuing, resource contention, cancellation, and provider overhead. Under deterministic target inference and identical accepted inputs, one-step continuation equivalence follows; this is conditional, not an unconditional zero-degradation guarantee. Full definitions, derivations, assumptions, and the continuation-equivalence proof are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
+These equations assume ideal overlap and omit queuing, resource contention, cancellation, and provider overhead. Under deterministic target inference and identical accepted inputs, one-step continuation equivalence follows; this is conditional, not an unconditional zero-degradation guarantee. Full definitions, derivations, assumptions, and proofs are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
 
 ## Repository map
 
 ```text
 src/spec_agent/
-  core/       async runtime, verifier, history transaction manager
+  core/       async runtime, adaptive cost gate, verifier, history transactions
   models/     model protocols and OpenAI-compatible target/world adapters
   tools/      guarded subprocess tool and real-output replay cache
 docs/         architecture, formal model/proofs, benchmark protocol

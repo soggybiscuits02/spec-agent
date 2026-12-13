@@ -1,6 +1,6 @@
 # Runtime Invariants: Short Proofs
 
-These arguments concern the Python runtime's one-step control flow. They do not prove world-model accuracy, provider cache semantics, or equivalence for nondeterministic inference. See [Formal Model](FORMAL_MODEL.md) for timing assumptions and the conditional continuation-equivalence proposition.
+These arguments concern the Python runtime's one-step control flow. They do not prove world-model accuracy, provider cache semantics, or equivalence for nondeterministic inference. See [Formal Model](FORMAL_MODEL.md) for the complete timing model and conditional continuation-equivalence proposition.
 
 ## Notation
 
@@ -28,7 +28,7 @@ A history is a finite list `H` of message dictionaries. `deepcopy(H)` denotes a 
 
 **Claim.** A normal invocation of `execute_step_speculative` launches one `tool_executor(call)` task and does not call the executor again during mismatch correction.
 
-**Proof.** The speculative branch contains one creation site for `real_task = create_task(tool_executor(call))`. All subsequent branches use `real_output` as data; the mismatch branch invokes only `target_llm`. No branch invokes `tool_executor` a second time. This proves a property of the runtime control flow, not that the underlying command itself cannot spawn subprocesses or have side effects. ∎
+**Proof.** The speculative branch contains one creation site for `real_task = create_task(timed_tool())`; `timed_tool` contains the single executor call. All subsequent branches use `real_output` as data; the mismatch branch invokes only `target_llm`. No branch invokes `tool_executor` a second time. This proves a property of the runtime control flow, not that the underlying command itself cannot spawn subprocesses or have side effects. ∎
 
 ## Lemma 5 — Byte-exact verification is sound for string identity
 
@@ -36,9 +36,22 @@ A history is a finite list `H` of message dictionaries. `deepcopy(H)` denotes a 
 
 **Proof.** The exact-mode predicate is the Python string equality expression `spec_out == real_out`. For strings this is equality of their Unicode code-point sequences. Hence the values supplied to the verifier are identical. This says nothing about equality of model hidden state or provider serialization beyond those string values. ∎
 
+## Lemma 6 — Point-estimate adaptive routing matches its break-even equation
+
+**Claim.** Given fixed estimates in `AdaptiveSpeculationGate.evaluate`, the returned expected saving is positive exactly when the point-estimate expected STE cost is lower than the point-estimate sequential cost, subject to the gate's additional hit-rate and known-fast policy checks.
+
+**Proof.** The gate defines `A=max(E,S+R)`, `hit=A+O`, `miss=hit+B`, and `seq=E+R`, where `E` is estimated tool time, `S` predictor time, `R` continuation time, `O` scheduling plus verifier overhead, and `B` miss correction time. Its acceptance estimate is `p`. It computes
+
+\[
+seq - [p\,hit+(1-p)\,miss]
+= E+R-A-O-(1-p)B.
+\]
+
+This value is strictly positive iff `E+R-A > O+(1-p)B`, the break-even inequality in `FORMAL_MODEL.md`. The router also applies policy guards (minimum hit rate and cold-start fast-tool bypass), so a positive point estimate is necessary but may not be sufficient for routing to STE. The proof does not turn noisy sample means into a statistical performance guarantee. ∎
+
 ## Corollary — Conditional accepted continuation identity
 
-Suppose the exact-mode verifier accepts, the target is deterministic and stateless with respect to hidden state, and both candidate and sequential calls receive the same complete history and model configuration. By Lemma 5, each continuation sees the same tool-output string. The target therefore returns the same continuation. This corollary depends on the stated deterministic-model and equal-context assumptions; exact tool text alone is insufficient when a provider is stochastic or has hidden mutable state.
+Suppose the exact-mode verifier accepts, the target is deterministic and stateless with respect to hidden state, and both candidate and sequential calls receive the same complete history and model configuration. By Lemma 5, each continuation sees the same tool-output string. The target therefore returns the same continuation. This corollary depends on the deterministic-model and equal-context assumptions; exact tool text alone is insufficient when a provider is stochastic or has hidden mutable state.
 
 ## Non-claims
 
