@@ -20,8 +20,11 @@ def test_episode_budget_reserves_enforceable_work_and_latches():
     assert budget.admissible_branch_count(1, max_tokens_per_branch=5) == 0
     assert budget.locked_out is True
     assert budget.metrics()["reserved_wasted_tokens"] == 10
+    budget.record_wasted_branches(1)
+    assert budget.metrics()["wasted_branches"] == 1
     budget.reset()
     assert budget.metrics()["state"] == "active"
+    assert budget.metrics()["wasted_branches"] == 0
 
 
 def test_missing_target_token_cap_fails_closed_when_token_budget_configured():

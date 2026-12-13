@@ -54,6 +54,7 @@ class EpisodeBudgetController:
         self.state = EpisodeBudgetState.ACTIVE
         self.lockout_reason: str | None = None
         self.reserved_branches = 0
+        self.wasted_branches = 0
         self.reserved_wasted_tokens = 0
         self.consecutive_misses = 0
         self.misses = 0
@@ -179,6 +180,15 @@ class EpisodeBudgetController:
             ):
                 self._lockout("speculative token budget reached")
 
+    def record_wasted_branches(self, branches: int) -> None:
+        """Record candidate branches discarded or locally cancelled after reservation."""
+        if type(branches) is not int or branches < 0:
+            raise ValueError("branches must be a non-negative integer")
+        with self._lock:
+            if self.wasted_branches + branches > self.reserved_branches:
+                raise ValueError("wasted branches cannot exceed reserved branches")
+            self.wasted_branches += branches
+
     def lockout(self, reason: str) -> None:
         with self._lock:
             self._lockout(reason)
@@ -189,6 +199,7 @@ class EpisodeBudgetController:
             self.state = EpisodeBudgetState.ACTIVE
             self.lockout_reason = None
             self.reserved_branches = 0
+            self.wasted_branches = 0
             self.reserved_wasted_tokens = 0
             self.consecutive_misses = 0
             self.misses = 0
@@ -201,6 +212,7 @@ class EpisodeBudgetController:
                 "state": self.state.value,
                 "lockout_reason": self.lockout_reason,
                 "reserved_branches": self.reserved_branches,
+                "wasted_branches": self.wasted_branches,
                 "reserved_wasted_tokens": self.reserved_wasted_tokens,
                 "max_aborted_branches": self.max_aborted_branches,
                 "max_wasted_continuation_tokens": self.max_wasted_continuation_tokens,

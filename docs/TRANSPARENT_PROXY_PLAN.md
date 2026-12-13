@@ -4,7 +4,7 @@
 
 Keep `spec-agent` as an opt-in middleware around a harness the developer already uses. Do not create another agent UI or require a Python rewrite. The first useful product should be an **OpenAI-compatible Chat Completions proxy** with strict pass-through behavior, followed by a small `spec-agent wrap <command>` launcher for explicitly supported clients. Add Anthropic Messages and OpenAI Responses as separate protocol adapters only after their contract tests exist. Do not advertise `wrap <any-agent>` yet.
 
-Phase A is now implemented as a narrow OpenAI Chat Completions HTTP/1.1 pass-through, with `serve` and `wrap` commands. It forwards requests to a configured upstream and streams responses unchanged; it does not speculate. The separate `SpecAgentHTTPServer` remains an authenticated local gateway to the Python engine, not an upstream proxy.
+Phase A is implemented as a narrow OpenAI Chat Completions HTTP/1.1 pass-through, with `serve` and `wrap` commands. Stage 2 adds passive single-tool turn observation and one bounded, exact-match turn-ahead candidate lane; other protocol adapters and generalized harness compatibility remain out of scope. The separate `SpecAgentHTTPServer` remains an authenticated local gateway to the Python engine, not an upstream proxy.
 
 ## Correctness boundaries
 
@@ -14,7 +14,7 @@ A proxy can observe a client-managed tool loop without running the harness's too
 - Some harnesses execute tools internally, use a different endpoint, or do not expose the raw tool result in a later request. Such calls must be pass-through and receive no speculation.
 - An MCP stdio wrapper can observe MCP requests and responses, but does not by itself know which model continuation to prefetch. It is a later integration, not a substitute for a model API proxy.
 - A proxy must never execute a tool. The harness remains the only tool executor. This avoids duplicate tool execution by this component, but does not make harness tools side-effect-free or provide OS isolation.
-- A predicted output is not a correctness guarantee. Start with byte-exact tool-result matching and no history canonicalization. Abstract equivalence can change model input and task behavior; it needs an explicit, separately tested policy.
+- A predicted output is not a correctness guarantee. The current lane compares outputs after the existing conservative `canonicalize_pytest_output` transform; that only removes a recognized successful pytest-summary duration. No conversation history is canonicalized. Any broader equivalence policy could change model input and requires explicit, separate tests.
 - Cancellation closes the local speculative stream. It cannot guarantee that the remote provider stops inference or billing. Speculation can use additional inference even when no candidate is ultimately returned.
 - A prefetched response is usable only when the continuation request can be matched to the same protocol, model, tools, generation settings, and conversation prefix. With stochastic decoding, a pre-generated continuation is a valid sampled response under compatible settings, not proof it is the exact continuation a non-speculative run would have sampled.
 - Do not promise sub-millisecond TTFT, zero extra cost, automatic permission detection, or speedup before measuring the supported harness/provider combinations.
@@ -98,13 +98,13 @@ This design can reduce waiting after the harness submits the next request when t
 
 Not yet covered by that small test set: TLS certificate-failure behavior, client disconnect during a long response, malformed upstream framing matrix, idle timeout behavior, and compatibility against named real harness versions. Keep the feature labelled pass-through/experimental until those cases are tested.
 
-### Phase B — Observe and learn, still pass-through
+### Phase B — Observe and learn, still pass-through (implemented narrowly)
 
-Parse a copy of streamed tool-call events while forwarding the original response bytes unchanged. Add a fake harness sequence that sends a tool result in a subsequent request. Verify parsing across split SSE chunks, multiple choice/event shapes, malformed streams, disconnects, and request correlation. Collect opt-in aggregate latency and hit/miss eligibility metrics without recording sensitive payloads. Do not prefetch yet.
+The proxy parses a bounded copy of strict Chat Completions JSON/SSE tool-call responses while forwarding original response bytes unchanged. It passively correlates the later tool-result request using auth fingerprint and `tool_call_id`, and records outcomes, observed harness gap, gate telemetry, and calibration observations in memory. Only one function tool call is accepted; other shapes abstain. Localhost tests cover cold-to-warm learning and split-by-transport SSE delivery indirectly. Broader parser-shape, disconnect, malformed-stream, and concurrent-session matrices remain to be added.
 
-### Phase C — One exact-match prefetch lane
+### Phase C — One exact-match prefetch lane (initial implementation present)
 
-Add a pluggable predictor interface, one in-flight candidate per conversation, exact output matching, request fingerprints, hard resource limits, adapter-enforced completion cap, and cancellation. Use deterministic fake provider sockets to test hit, miss, stale prefix, provider error, client disconnect, overflow, expiry, shutdown, and concurrent conversations. For every case, prove no candidate is sent before reconciliation and no tool is executed twice by the proxy. Record speculative work and local cancellation separately; do not label either as provider billing saved.
+One selected prediction can launch a bounded candidate request after a tool-call response, subject to existing gate and episode budgets, a required completion cap, max concurrency, and a per-candidate SSE-body buffer cap. The proxy never executes a tool. It compares upstream path, request headers/envelope, exact message prefix, tool-call ID, and observed output (after the conservative pytest-output canonicalizer) before serving the candidate; a mismatch cancels it locally and sends the real request upstream. Localhost tests cover a cold-to-warm hit, replay of buffered bytes followed by live SSE, and an intervening tool-output mismatch. Broader tests for provider errors, disconnects, buffer overflow, expiry, shutdown, and concurrent conversations remain. Local cancellation does not prove provider-side compute or billing stopped, and the tests establish behavior—not end-to-end speedup.
 
 ### Phase D — CLI and one harness integration
 
@@ -120,4 +120,4 @@ Before reporting benefit, compare the same harness, model, tool approvals, promp
 
 ## Current repository status
 
-The project has an engine, adaptive gate, predictors/auditor, OpenAI-compatible model adapter, authenticated local engine gateway, and an experimental OpenAI Chat Completions pass-through with `serve` and `wrap` commands. The proxy does not yet parse tool turns, prefetch continuations, or implement Anthropic Messages/OpenAI Responses. The next step is Phase B observation-only parsing with pass-through unchanged, then an exact-match bounded prefetch lane. Validate `wrap` against one specifically named harness/client version before claiming harness compatibility.
+The project has an engine, adaptive gate, Bayesian outcome model, calibration auditor, episode budgets, authenticated local engine gateway, and an experimental OpenAI Chat Completions proxy with `serve` and `wrap`. The proxy now observes strict single-function-tool turns and supports one bounded, exact-match continuation candidate lane with pass-through fallback. Localhost tests cover cold-to-warm learning, buffered-plus-live SSE replay, and mismatch cancellation. The proxy does not implement Anthropic Messages/OpenAI Responses, and no named harness/client compatibility or end-to-end speedup is established. Next steps are to expand failure/concurrency/resource-limit tests and validate against one specifically named harness/client version before making any compatibility claim.
