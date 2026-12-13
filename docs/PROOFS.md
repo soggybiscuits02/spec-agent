@@ -1,0 +1,48 @@
+# Runtime Invariants: Short Proofs
+
+These arguments concern the Python runtime's one-step control flow. They do not prove world-model accuracy, provider cache semantics, or equivalence for nondeterministic inference. See [Formal Model](FORMAL_MODEL.md) for timing assumptions and the conditional continuation-equivalence proposition.
+
+## Notation
+
+A history is a finite list `H` of message dictionaries. `deepcopy(H)` denotes a recursive copy. `Call(c)` is the tool-call value selected by the target. Let `append_tool(H,c,o)` be the engine's `_with_tool_result` function, which appends an assistant tool-call record and the corresponding tool result to a fresh deep-copied history.
+
+## Lemma 1 — Snapshot isolation
+
+**Claim.** If a transaction is begun from history `H`, subsequent in-place mutation of `H` does not mutate the transaction's stored snapshot.
+
+**Proof.** `SpeculativeMemory.begin` constructs `HistoryTransaction(..., snapshot=deepcopy(history))`. By the recursive-copy semantics of `deepcopy` for the supported Python values, the returned list and nested containers are distinct objects from those in `H`. Therefore mutations of the original history do not alias the snapshot. The lemma assumes the history contains values with ordinary deepcopy behavior; callers should not put live sockets, generators, or custom objects with surprising copy semantics in message content. ∎
+
+## Lemma 2 — Transaction resolution is one-shot
+
+**Claim.** A transaction can successfully transition from `OPEN` to `COMMITTED` or `ROLLED_BACK` at most once through `SpeculativeMemory`.
+
+**Proof.** Both `commit` and `rollback` call `_ensure_open` before changing state. That guard raises unless the state is `OPEN`. A successful call sets a terminal state (`COMMITTED` or `ROLLED_BACK`), neither of which is `OPEN`. Every later resolution attempt therefore raises before mutating state. ∎
+
+## Lemma 3 — Mismatch fallback uses the real output
+
+**Claim.** If speculative execution completes with a failed verifier decision, the continuation request is constructed from the saved history branch and the actual tool output, not the predicted output.
+
+**Proof.** In `execute_step_speculative`, the false-verification branch calls `memory.rollback(transaction)`, obtaining a copy of the transaction snapshot. It then constructs `corrected = _with_tool_result(rollback, call, real_output)` and invokes the target on a deep copy of `corrected`. The predicted continuation is not appended to `corrected`. Thus the corrective target input contains the real output. ∎
+
+## Lemma 4 — The runtime launches one real tool operation per step
+
+**Claim.** A normal invocation of `execute_step_speculative` launches one `tool_executor(call)` task and does not call the executor again during mismatch correction.
+
+**Proof.** The speculative branch contains one creation site for `real_task = create_task(tool_executor(call))`. All subsequent branches use `real_output` as data; the mismatch branch invokes only `target_llm`. No branch invokes `tool_executor` a second time. This proves a property of the runtime control flow, not that the underlying command itself cannot spawn subprocesses or have side effects. ∎
+
+## Lemma 5 — Byte-exact verification is sound for string identity
+
+**Claim.** Under mode `exact`, if the verifier returns `True`, the predicted and real output strings are identical.
+
+**Proof.** The exact-mode predicate is the Python string equality expression `spec_out == real_out`. For strings this is equality of their Unicode code-point sequences. Hence the values supplied to the verifier are identical. This says nothing about equality of model hidden state or provider serialization beyond those string values. ∎
+
+## Corollary — Conditional accepted continuation identity
+
+Suppose the exact-mode verifier accepts, the target is deterministic and stateless with respect to hidden state, and both candidate and sequential calls receive the same complete history and model configuration. By Lemma 5, each continuation sees the same tool-output string. The target therefore returns the same continuation. This corollary depends on the stated deterministic-model and equal-context assumptions; exact tool text alone is insufficient when a provider is stochastic or has hidden mutable state.
+
+## Non-claims
+
+- Prefix, JSON, and semantic verification do not establish byte-identical target contexts.
+- Python history rollback does not restore a remote or local model's KV cache.
+- No control-flow invariant can undo an external side effect from the one real tool call.
+- These proofs establish behavior of the implementation, not a statistical speedup or accuracy bound for a predictor.
