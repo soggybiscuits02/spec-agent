@@ -28,6 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     wrap.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     wrap.add_argument("--max-concurrent-requests", type=int, default=32)
     wrap.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
+    wrap.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
+    wrap.add_argument("--max-parallel-tools", type=int, default=4)
     wrap.add_argument("--protocol", choices=("openai", "anthropic", "auto"), default="openai")
     wrap.add_argument("--base-url-env", default=None, help="override the protocol's default Base URL environment variable")
     wrap.add_argument("--summary", action="store_true", help="print aggregate proxy telemetry to stderr on exit")
@@ -42,6 +44,8 @@ def _add_proxy_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-concurrent-requests", type=int, default=32)
     parser.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
+    parser.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
+    parser.add_argument("--max-parallel-tools", type=int, default=4)
 
 
 def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIChatCompletionsProxy:
@@ -59,6 +63,8 @@ def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIC
         max_concurrent_requests=args.max_concurrent_requests,
         prefetch_ttl_ms=getattr(args, "prefetch_ttl_ms", 10_000),
         enabled_protocols=enabled_protocols,
+        parallel_safe_tools=set(getattr(args, "parallel_safe_tool", [])),
+        max_parallel_tools=getattr(args, "max_parallel_tools", 4),
     )
 
 

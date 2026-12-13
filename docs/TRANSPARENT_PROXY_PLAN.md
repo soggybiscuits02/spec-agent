@@ -4,7 +4,7 @@
 
 Keep `spec-agent` as an opt-in middleware around a harness the developer already uses. Do not create another agent UI or require a Python rewrite. The first useful product should be an **OpenAI-compatible Chat Completions proxy** with strict pass-through behavior, followed by a small `spec-agent wrap <command>` launcher for explicitly supported clients. Add Anthropic Messages and OpenAI Responses as separate protocol adapters only after their contract tests exist. Do not advertise `wrap <any-agent>` yet.
 
-Phase A is implemented as a narrow HTTP/1.1 pass-through, with `serve` and `wrap` commands. Stage 2 added passive single-tool observation and one bounded exact-match candidate lane; Stage 3 adds session-prefix-scoped history rewrites, conservative envelope normalization, an experimental Anthropic Messages adapter, and an idle prefetch reaper. Generalized harness compatibility remains out of scope. The separate `SpecAgentHTTPServer` remains an authenticated local gateway to the Python engine, not an upstream proxy.
+Phase A is implemented as a narrow HTTP/1.1 pass-through, with `serve` and `wrap` commands. Later stages added passive tool observation, one bounded exact-match candidate lane, session-prefix-scoped history rewrites, conservative envelope normalization, an Anthropic Messages adapter, and an idle prefetch reaper. Stage 4 adds bounded multi-tool batches only when every tool name is explicitly configured in `parallel_safe_tools`; generalized harness compatibility remains out of scope. The separate `SpecAgentHTTPServer` remains an authenticated local gateway to the Python engine, not an upstream proxy.
 
 ## Correctness boundaries
 
@@ -14,7 +14,7 @@ A proxy can observe a client-managed tool loop without running the harness's too
 - Some harnesses execute tools internally, use a different endpoint, or do not expose the raw tool result in a later request. Such calls must be pass-through and receive no speculation.
 - An MCP stdio wrapper can observe MCP requests and responses, but does not by itself know which model continuation to prefetch. It is a later integration, not a substitute for a model API proxy.
 - A proxy must never execute a tool. The harness remains the only tool executor. This avoids duplicate tool execution by this component, but does not make harness tools side-effect-free or provide OS isolation.
-- A predicted output is not a correctness guarantee. The current lane compares outputs after the conservative `canonicalize_pytest_output` transform, which removes only a recognized successful pytest-summary duration in supported plain-text or structured envelopes. On an accepted hit, a bounded LRU rewrites only a later historical tool-result string whose credential fingerprint, protocol, tool-call ID, and preceding-message prefix all match. This is a targeted transcript rewrite, not general history canonicalization, and does not guarantee a provider's opaque KV-cache behavior.
+- A predicted output is not a correctness guarantee. The current lane compares outputs after the conservative `canonicalize_pytest_output` transform, which removes only a recognized successful pytest-summary duration in supported plain-text or structured envelopes. On an accepted hit, a bounded LRU rewrites only a later historical tool-result string whose credential fingerprint, protocol, ordered tool-ID vector, and preceding-message prefix all match. This is a targeted transcript rewrite, not general history canonicalization, and does not guarantee a provider's opaque KV-cache behavior.
 - Cancellation closes the local speculative stream. It cannot guarantee that the remote provider stops inference or billing. Speculation can use additional inference even when no candidate is ultimately returned.
 - A prefetched response is usable only when the continuation request can be matched to the same protocol, model, tools, generation settings, and conversation prefix. With stochastic decoding, a pre-generated continuation is a valid sampled response under compatible settings, not proof it is the exact continuation a non-speculative run would have sampled.
 - Do not promise sub-millisecond TTFT, zero extra cost, automatic permission detection, or speedup before measuring the supported harness/provider combinations.
@@ -24,7 +24,8 @@ A proxy can observe a client-managed tool loop without running the harness's too
 First ship an explicit command, not implicit harness detection:
 
 ```text
-spec-agent serve --upstream https://provider.example/v1 --host 127.0.0.1 --port 8787
+spec-agent serve --upstream https://provider.example/v1 --host 127.0.0.1 --port 8787 \
+  --parallel-safe-tool read_status --max-parallel-tools 4
 ```
 
 Then, for a harness verified to support the configured endpoint override:
@@ -57,13 +58,13 @@ Keep transport and protocol parsing separate. Each adapter owns:
 - request fingerprinting and eligibility checks;
 - client disconnect and upstream close behavior.
 
-Unsupported paths, malformed or oversized bodies, unknown event shapes, multiple/parallel tool calls in the initial slice, and missing correlation data all fall through to ordinary pass-through or a sanitized protocol error. Do not partially rewrite a request.
+Unsupported paths, malformed or oversized bodies, unknown event shapes, tool batches over `max_parallel_tools`, batches containing any name outside the explicit `parallel_safe_tools` allowlist, and missing correlation data all fall through to ordinary pass-through or a sanitized protocol error. Do not partially rewrite a request.
 
 ### 2. Turn/session association
 
 Maintain a bounded, in-memory pending-prefetch table. A pending entry should include a random internal ID, an opaque conversation/request fingerprint, the exact parsed tool call, model and generation parameters, timestamps, bounded stream buffer state, and cancellation handle. Do not use raw prompts or API keys as map keys or log fields. Expire entries promptly and cancel them on disconnect, mismatch, timeout, capacity pressure, or shutdown.
 
-The first implementation should support one eligible, client-managed tool call at a time. It rejects ambiguous parallel tool results rather than guessing how they map. If the next request cannot be unambiguously associated with the pending turn, it forwards unchanged and cancels a uniquely matching pending lane; ambiguous sessions expire by TTL rather than risking cross-session rewrites. Accepted-hit history rewrites are separately bounded in an LRU and require an exact preceding-message fingerprint.
+Single-tool turns remain supported. Parallel batches are eligible only for 2 through the configured maximum (default 4), when every tool is explicitly allowlisted as parallel-safe. The proxy maintains one pending joint candidate vector per batch, not a Cartesian product. It correlates the exact ordered tool-ID vector and preceding assistant/message prefix; reordered, missing, or ambiguous results cancel/bypass rather than guessing. Accepted-hit history rewrites are separately bounded in an LRU and commit atomically for the whole batch only after an all-hit response.
 
 ### 3. Prefetch and reconciliation
 
@@ -72,14 +73,14 @@ After the upstream tool-call response has been safely observed, launch a candida
 On the next harness request:
 
 1. Parse and associate the real tool result with its original tool call.
-2. Compare the actual result after the conservative output canonicalizer; unknown shapes and failures are unchanged, while supported pytest timing/envelope differences normalize consistently.
+2. For a batch, verify the exact ordered tool IDs and preceding envelope, then canonicalize and learn each observed result. The single joint candidate is accepted only if every result matches. The dependency-free joint lower bound is `max(0, sum(p_m^LCB) - (M - 1))`; the conditional-independence product `prod(p_m^LCB)` is a different, assumption-dependent comparison and is not used by the gate. Unknown shapes and failures are unchanged, while supported pytest timing/envelope differences normalize consistently.
 3. Verify the continuation request fingerprint matches the speculative request on every field other than the reconciled result and transport-only fields.
 4. On a hit, return the candidate response using the selected provider protocol's valid status, headers, and SSE framing. Buffer only enough to validate response metadata and enforce a memory cap; once candidate bytes are sent to the client they cannot be retracted.
-5. On a miss, close/cancel the candidate locally, record the miss, and send the original request upstream unchanged.
+5. On any partial batch mismatch, close/cancel the single joint candidate, record one wasted branch, commit no partial history rewrite, record the miss, and send the original request upstream unchanged.
 6. On any ambiguity or internal failure, fail open to the real upstream request. Do not emit candidate tokens before the result and request have been reconciled.
-7. After an accepted hit, retain the canonical tool content in a bounded LRU and rewrite that historical result on later requests only when auth fingerprint, protocol, tool-call ID, and exact preceding-message prefix match. The proxy cannot rewrite the harness's local memory or promise remote prefix-cache hits.
+7. After an accepted hit, retain the canonical tool content in a bounded LRU and rewrite that historical result on later requests only when auth fingerprint, protocol, exact ordered tool-ID vector, and preceding-message prefix match. The proxy cannot rewrite the harness's local memory or promise remote prefix-cache hits.
 
-This design can reduce waiting after the harness submits the next request when the candidate is ready. It does not remove the time spent running the actual tool and does not imply the candidate will be ready before the harness's HTTP request arrives.
+This is a turn-ahead observational proxy: the client remains the tool executor while the proxy observes a response and speculates on the continuation. It can reduce waiting after the harness submits the next request when the candidate is ready. It does not remove the time spent running the actual tool and does not imply the candidate will be ready before the harness's HTTP request arrives. Any byte-identical prompt-prefix property is a client-side request-construction invariant only; provider KV-cache reuse is not guaranteed.
 
 ### 4. Pass-through and security defaults
 
@@ -101,11 +102,11 @@ Not yet covered by that small test set: TLS certificate-failure behavior, client
 
 ### Phase B — Observe and learn, still pass-through (implemented narrowly)
 
-The proxy parses bounded copies of strict Chat Completions and Anthropic Messages JSON/SSE tool-use responses while forwarding original response bytes unchanged. It passively correlates the later tool-result request using auth fingerprint, protocol, and tool-call identity, and records outcomes, observed harness gap, gate telemetry, and calibration observations in memory. Only one function/tool-use block is accepted; unsupported event/block shapes abstain. Localhost tests cover both protocols, including Anthropic streamed tool-use assembly. Broader parser-shape, disconnect, malformed-stream, and concurrent-session matrices remain.
+The proxy parses bounded copies of strict Chat Completions and Anthropic Messages JSON/SSE tool-use responses while forwarding original response bytes unchanged. It passively correlates the later tool-result request using auth fingerprint, protocol, and tool-call identity, and records outcomes, observed harness gap, gate telemetry, and calibration observations in memory. Single-call and bounded multi-call function/tool-use blocks are parsed; unsupported event/block shapes abstain, and speculative parallel eligibility still requires the explicit safe-tool allowlist. Localhost tests cover both protocols, including Anthropic streamed tool-use assembly. Broader parser-shape, disconnect, malformed-stream, and concurrent-session matrices remain.
 
 ### Phase C — One exact-match prefetch lane (initial implementation present)
 
-One selected prediction can launch a bounded candidate request after an assistant tool-use response, subject to existing gate and episode budgets, a required completion cap, max concurrency, per-candidate SSE-body cap, and `prefetch_ttl_ms` reaper. The proxy never executes a tool. It compares protocol/path, request headers/envelope, exact message prefix, tool-call ID, and observed output after conservative canonicalization before serving; mismatches cancel locally and use the real request. After an accepted hit, a bounded LRU can canonicalize the same historical tool-result content in later requests when its prefix scope matches exactly. Localhost tests cover cold-to-warm learning, buffered-plus-live SSE hits, mismatch cancellation, t+2 history rewriting, Anthropic Messages tool-use/result SSE, and idle-prefetch expiry. Broader provider-error, disconnect, malformed-stream, and concurrent-conversation tests remain. Local cancellation does not prove provider compute or billing stopped; tests establish behavior, not end-to-end speedup.
+One selected prediction can launch a bounded candidate request after a single tool-use response. For an explicitly allowlisted batch, exactly one top-1 joint outcome vector can launch one bounded candidate request, subject to the Frechet lower-bound adaptive gate, episode budgets, a required completion cap, max concurrency, per-candidate SSE-body cap, and `prefetch_ttl_ms` reaper. The proxy never executes a tool. It compares protocol/path, request headers/envelope, exact message prefix, ordered tool IDs, and all observed outputs after conservative canonicalization before serving; mismatches cancel locally and use the real request. After an accepted hit, a bounded LRU can canonicalize the same historical tool-result content in later requests when its prefix scope matches exactly. Localhost tests cover cold-to-warm learning, buffered-plus-live SSE hits, mismatch cancellation, t+2 history rewriting, Anthropic Messages tool-use/result SSE, and idle-prefetch expiry. Broader provider-error, disconnect, malformed-stream, and concurrent-conversation tests remain. Local cancellation does not prove provider compute or billing stopped; tests establish behavior, not end-to-end speedup.
 
 ### Phase D — CLI and one harness integration
 
@@ -113,12 +114,14 @@ One selected prediction can launch a bounded candidate request after an assistan
 
 ### Phase E — Additional protocols and MCP
 
-Anthropic Messages now has a separate narrow adapter and localhost contract tests for one client-managed `tool_use`/`tool_result` turn. Expand its event-shape and real-client coverage before naming compatible harnesses. OpenAI Responses and MCP remain future adapters, each requiring separate schemas and end-to-end contract tests. Track compatibility by harness version, endpoint, model, tool mode, streaming behavior, and auth mode; unsupported combinations stay pass-through-only.
+Anthropic Messages now has a separate narrow adapter and localhost contract tests for client-managed single and bounded parallel `tool_use`/`tool_result` turns. Expand its event-shape and real-client coverage before naming compatible harnesses. OpenAI Responses and MCP remain future adapters, each requiring separate schemas and end-to-end contract tests. Track compatibility by harness version, endpoint, model, tool mode, streaming behavior, and auth mode; unsupported combinations stay pass-through-only.
 
 ## Measurement protocol
+
+`benchmarks/benchmark_proxy_live.py` is an opt-in live runner. It requires an explicit `--endpoint`, supports `--protocol openai|anthropic`, `--steps`, and `--mode passthrough|speculative|both`, and is not invoked by unit tests. Its local tool executor uses argument-vector subprocess calls with no shell and accepts only the exact read-only commands `git status`, `find`, and `pytest -q`. It reports round-trip latency, client-observed next-turn SSE TTFT, proxy hit/miss/abort counters, calibration diagnostics, and wasted-branch budget metrics as JSON. Review the endpoint and credentials before use; the live provider may incur charges.
 
 Before reporting benefit, compare the same harness, model, tool approvals, prompts/tasks, generation settings, and provider region with proxy speculation off and on. Report end-to-end task quality/success, wall-clock completion, target and speculative token usage where actually returned, eligible/hit/miss rates, tool duration, prefetch readiness at the next request, memory/cancellation behavior, and the exact sample size. Tool-only local timings do not establish end-to-end speedup. No live benchmark should run without an authorized endpoint and configured credentials.
 
 ## Current repository status
 
-The project has an engine, adaptive gate, Bayesian outcome model, calibration auditor, episode budgets, authenticated local engine gateway, and an experimental HTTP/1.1 proxy for OpenAI Chat Completions and a narrow Anthropic Messages subset. The proxy supports strict single-tool observation, one bounded exact-match candidate lane, session-prefix-scoped canonical history rewrites, JSON/text pytest envelope normalization, idle-prefetch TTL cancellation, and optional `wrap --summary` counters. Stage 3 localhost tests include both protocols and t+2 rewrite/TTL cases. OpenAI Responses and other harness-specific variations remain unsupported; no named harness/client compatibility or end-to-end speedup is established. Next steps are broader failure/concurrency/resource-limit tests and validation against specifically named harness versions before any compatibility claims.
+The project has an engine, adaptive gate, Bayesian outcome model, calibration auditor, episode budgets, authenticated local engine gateway, and an experimental HTTP/1.1 proxy for OpenAI Chat Completions and a narrow Anthropic Messages subset. The proxy supports single-tool and explicitly allowlisted parallel batches (default maximum 4), one top-1 joint candidate vector, exact ordered-ID/envelope verification, atomic all-hit history rewrites, JSON/text pytest envelope normalization, idle-prefetch TTL cancellation, and optional `wrap --summary` counters. The opt-in live benchmark is not run by tests and makes no performance claim. OpenAI Responses and other harness-specific variations remain unsupported; no named harness/client compatibility or end-to-end speedup is established. Broader failure/concurrency/resource-limit tests and validation against specifically named harness versions remain necessary.

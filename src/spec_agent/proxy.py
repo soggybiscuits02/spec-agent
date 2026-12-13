@@ -34,6 +34,7 @@ from spec_agent.tools.canonicalize import canonicalize_pytest_output
 from spec_agent.proxy_formats import FORMATS_BY_PATH, WireFormatAdapter
 from spec_agent.proxy_turn import (
     ContextualToolCall,
+    ObservedToolBatch,
     ObservedToolTurn,
     canonical_digest,
     strict_json_loads,
@@ -95,6 +96,15 @@ class _PendingToolTurn:
     completion_cap: int | None
     candidates: dict[str, _PrefetchCandidate]
     candidate_bodies: dict[str, dict[str, Any]]
+    tool_calls: tuple[ContextualToolCall, ...] = ()
+    tool_call_ids: tuple[str, ...] = ()
+    call_predictions: tuple[OutcomePrediction | None, ...] = ()
+    call_lower_bounds: tuple[float | None, ...] = ()
+    predicted_outputs: tuple[str, ...] = ()
+    candidate_output_key: str | None = None
+    accepted_outputs: tuple[str, ...] | None = None
+    gate_tool_name: str | None = None
+    parallel: bool = False
     branch_count: int = 0
     observed_gap_ms: float = 0.0
     finished: bool = False
@@ -123,6 +133,9 @@ class TurnAheadProxyCoordinator:
         max_pending_turns: int = 32,
         pending_ttl_seconds: float = 120.0,
         max_session_rewrites: int = 512,
+        parallel_safe_tools: frozenset[str] = frozenset(),
+        max_parallel_tools: int = 4,
+        parallel_failure_delta: float = 0.05,
     ) -> None:
         if type(max_speculative_branches) is not int or not 1 <= max_speculative_branches <= 16:
             raise ValueError("max_speculative_branches must be an integer between 1 and 16")
@@ -132,6 +145,10 @@ class TurnAheadProxyCoordinator:
             raise ValueError("max_pending_turns must be a positive integer")
         if type(max_session_rewrites) is not int or max_session_rewrites < 1:
             raise ValueError("max_session_rewrites must be a positive integer")
+        if type(max_parallel_tools) is not int or not 2 <= max_parallel_tools <= 16:
+            raise ValueError("max_parallel_tools must be between 2 and 16")
+        if not 0 < parallel_failure_delta < 1:
+            raise ValueError("parallel_failure_delta must be between zero and one")
         if not 0 < pending_ttl_seconds < float("inf"):
             raise ValueError("pending_ttl_seconds must be finite and positive")
         self.proxy = proxy
@@ -140,7 +157,12 @@ class TurnAheadProxyCoordinator:
         self.max_pending_turns = max_pending_turns
         self.pending_ttl_seconds = float(pending_ttl_seconds)
         self.max_session_rewrites = max_session_rewrites
-        self._session_rewrites: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
+        self.parallel_safe_tools = parallel_safe_tools
+        self.max_parallel_tools = max_parallel_tools
+        self.parallel_failure_delta = parallel_failure_delta
+        self._session_rewrites: OrderedDict[
+            tuple[str, str, tuple[str, ...], str], tuple[str, ...]
+        ] = OrderedDict()
         self._session_context = f"process:{uuid.uuid4().hex}"
         self.model = bayesian_model or proxy._make_bayesian_model()
         self.gate = adaptive_gate or AdaptiveSpeculationGate(known_fast_tools=frozenset())
@@ -150,7 +172,7 @@ class TurnAheadProxyCoordinator:
             max_aborted_branches=64,
             max_consecutive_misses=3,
         )
-        self._pending: dict[tuple[str, str, str], _PendingToolTurn] = {}
+        self._pending: dict[int, _PendingToolTurn] = {}
         self.stats: dict[str, float | int] = {
             "turns_observed": 0,
             "prefetch_attempts": 0,
@@ -194,14 +216,20 @@ class TurnAheadProxyCoordinator:
         envelope = {key: value for key, value in request_body.items() if key != "messages"}
         return canonical_digest(envelope)
 
-    def remember_session_rewrite(self, pending: _PendingToolTurn, content: str) -> None:
+    def remember_session_rewrite(
+        self, pending: _PendingToolTurn, contents: str | tuple[str, ...]
+    ) -> None:
+        tool_call_ids = getattr(pending, "tool_call_ids", ()) or (pending.tool_call_id,)
+        canonical_contents = (contents,) if isinstance(contents, str) else tuple(contents)
+        if len(tool_call_ids) != len(canonical_contents):
+            return
         key = (
             pending.auth_fingerprint,
             pending.adapter.name,
-            pending.tool_call_id,
+            tool_call_ids,
             pending.prefix_fingerprint,
         )
-        self._session_rewrites[key] = content
+        self._session_rewrites[key] = canonical_contents
         self._session_rewrites.move_to_end(key)
         while len(self._session_rewrites) > self.max_session_rewrites:
             self._session_rewrites.popitem(last=False)
@@ -216,10 +244,10 @@ class TurnAheadProxyCoordinator:
             return 0
         auth = self._auth_fingerprint(headers)
         rewritten = 0
-        for key, content in list(self._session_rewrites.items()):
+        for key, contents in list(self._session_rewrites.items()):
             if key[0] != auth or key[1] != adapter.name:
                 continue
-            if adapter.rewrite_history_result(request_body, key[2], key[3], content):
+            if adapter.rewrite_history_results(request_body, key[2], key[3], contents):
                 self._session_rewrites.move_to_end(key)
                 rewritten += 1
         return rewritten
@@ -252,24 +280,29 @@ class TurnAheadProxyCoordinator:
         if request_body is None or not isinstance(request_body.get("messages"), list):
             return None
         auth = self._auth_fingerprint(headers)
-        referenced_ids = adapter.referenced_tool_call_ids(request_body)
-        for call_id in reversed(referenced_ids):
-            pending = self._pending.pop((auth, adapter.name, call_id), None)
-            if pending is not None:
-                return pending
-        # An ID/auth mutation or an intervening request on an unambiguous
-        # conversation prefix cancels, rather than orphaning, a stale lane.
-        foreign_matches = [
-            key for key in self._pending
-            if key[1] == adapter.name and key[2] in referenced_ids
+        referenced_ids = set(adapter.referenced_tool_call_ids(request_body))
+        matches = [
+            (key, pending) for key, pending in self._pending.items()
+            if pending.adapter.name == adapter.name
+            and referenced_ids.intersection(pending.tool_call_ids or (pending.tool_call_id,))
         ]
-        if len(foreign_matches) == 1:
-            return self._pending.pop(foreign_matches[0])
-        matches: list[tuple[str, str, str]] = []
+        same_auth = [(key, pending) for key, pending in matches if pending.auth_fingerprint == auth]
+        if len(same_auth) == 1:
+            key, pending = same_auth[0]
+            self._pending.pop(key, None)
+            return pending
+        if not same_auth and len(matches) == 1:
+            key, pending = matches[0]
+            self._pending.pop(key, None)
+            return pending
+
+        # If IDs were rewritten or removed, use an exact preceding-message
+        # prefix to cancel only one unambiguous pending lane for this credential.
         messages = request_body["messages"]
+        prefix_matches: list[tuple[int, _PendingToolTurn]] = []
         try:
             for key, pending in self._pending.items():
-                if key[0] != auth or key[1] != adapter.name:
+                if pending.auth_fingerprint != auth or pending.adapter.name != adapter.name:
                     continue
                 original_messages = pending.request_body.get("messages")
                 if (
@@ -278,12 +311,35 @@ class TurnAheadProxyCoordinator:
                     and canonical_digest(messages[:len(original_messages)])
                     == canonical_digest(original_messages)
                 ):
-                    matches.append(key)
+                    prefix_matches.append((key, pending))
         except (TypeError, ValueError):
             return None
-        if len(matches) == 1:
-            return self._pending.pop(matches[0])
+        if len(prefix_matches) == 1:
+            key, pending = prefix_matches[0]
+            self._pending.pop(key, None)
+            return pending
         return None
+
+    @staticmethod
+    def _parallel_gate_tool_name(calls: tuple[ContextualToolCall, ...]) -> str:
+        names = ",".join(sorted(call.name for call in calls))
+        return f"parallel:{names}"
+
+    @staticmethod
+    def _frechet_joint_lcb(marginal_lower_bounds: tuple[float, ...]) -> float:
+        if not marginal_lower_bounds:
+            return 0.0
+        return max(0.0, sum(marginal_lower_bounds) - (len(marginal_lower_bounds) - 1))
+
+    def _marginal_cantelli_lcb(self, prediction: OutcomePrediction, delta: float) -> float:
+        probability = float(prediction.probability)
+        variance = prediction.posterior_variance
+        if variance is None:
+            return probability
+        if not math.isfinite(variance) or variance < 0:
+            return 0.0
+        deviation = math.sqrt(variance) * math.sqrt((1 - delta) / delta)
+        return max(0.0, min(1.0, probability - deviation))
 
     async def register_assistant_turn(
         self,
@@ -291,44 +347,126 @@ class TurnAheadProxyCoordinator:
         headers: list[tuple[str, str]],
         upstream_path: str,
         adapter: WireFormatAdapter,
-        observed: ObservedToolTurn | None,
+        observed: ObservedToolTurn | ObservedToolBatch | None,
     ) -> None:
         if request_body is None or observed is None:
             return
         messages = request_body.get("messages")
         if not isinstance(messages, list) or any(not isinstance(item, dict) for item in messages):
             return
-        call = ContextualToolCall(
-            observed.call.name, observed.call.arguments, self._context_key(headers)
-        )
+        if isinstance(observed, ObservedToolBatch):
+            raw_calls = observed.calls
+            tool_call_ids = observed.tool_call_ids
+        else:
+            raw_calls = (observed.call,)
+            tool_call_ids = (observed.tool_call_id,)
+        if not raw_calls or len(raw_calls) != len(tool_call_ids) or len(set(tool_call_ids)) != len(tool_call_ids):
+            return
+        context = self._context_key(headers)
+        calls = tuple(ContextualToolCall(call.name, call.arguments, context) for call in raw_calls)
         prefix = copy.deepcopy(messages) + [copy.deepcopy(observed.assistant_message)]
         auth = self._auth_fingerprint(headers)
-        key = (auth, adapter.name, observed.tool_call_id)
-        previous = self._pending.pop(key, None)
-        if previous is not None:
-            await self.discard(previous)
+        previous_keys = [
+            key for key, pending in self._pending.items()
+            if pending.auth_fingerprint == auth
+            and pending.adapter.name == adapter.name
+            and set(pending.tool_call_ids or (pending.tool_call_id,)).intersection(tool_call_ids)
+        ]
+        for key in previous_keys:
+            await self.discard(self._pending.pop(key))
 
+        parallel = len(calls) > 1
         started = time.perf_counter()
+        predictions: list[OutcomePrediction] = []
+        call_predictions: tuple[OutcomePrediction | None, ...]
+        call_lower_bounds: tuple[float | None, ...]
         try:
-            predictions = self.model.posterior_outcomes(call, self.max_speculative_branches)
+            if parallel:
+                prediction_rows = [self.model.posterior_outcomes(call, 1) for call in calls]
+                call_predictions = tuple(row[0] if row else None for row in prediction_rows)
+                call_lower_bounds = tuple(
+                    self._marginal_cantelli_lcb(prediction, self.parallel_failure_delta / len(calls))
+                    if prediction is not None else None
+                    for prediction in call_predictions
+                )
+            else:
+                predictions = self.model.posterior_outcomes(calls[0], self.max_speculative_branches)
+                call_predictions = (predictions[0] if predictions else None,)
+                call_lower_bounds = (None,)
         except Exception:
             predictions = []
+            call_predictions = tuple(None for _ in calls)
+            call_lower_bounds = tuple(None for _ in calls)
         prediction_ms = (time.perf_counter() - started) * 1000
         cap = self._completion_cap(request_body)
         decision: GateDecision | None = None
         selected: list[OutcomePrediction] = []
         lower_bound: float | None = None
         candidate_bodies: dict[str, dict[str, Any]] = {}
+        predicted_outputs: tuple[str, ...] = ()
+        candidate_output_key: str | None = None
+        gate_tool_name = calls[0].name if not parallel else self._parallel_gate_tool_name(calls)
         width = 0
+
         if (
-            predictions
+            parallel
+            and len(calls) <= self.max_parallel_tools
+            and self.proxy.parallel_safe_tools
+            and all(call.name in self.proxy.parallel_safe_tools for call in calls)
+            and all(prediction is not None for prediction in call_predictions)
+            and all(
+                bound is not None and bound >= getattr(self.gate, "min_hit_rate", 0.0)
+                for bound in call_lower_bounds
+            )
+            and request_body.get("stream") is True
+            and cap is not None
+            and cap <= self.max_speculative_completion_tokens
+        ):
+            predicted_outputs = tuple(prediction.output for prediction in call_predictions if prediction is not None)
+            candidate_output_key = canonical_digest(list(predicted_outputs))
+            joint_lcb = self._frechet_joint_lcb(
+                tuple(float(bound) for bound in call_lower_bounds if bound is not None)
+            )
+            joint_prediction = OutcomePrediction(candidate_output_key, joint_lcb)
+            predictions = [joint_prediction]
+            try:
+                decision = self.gate.choose_branch_width(
+                    gate_tool_name, [joint_prediction], max_branches=1
+                )
+                width = min(1, decision.branch_width)
+                if width:
+                    selected = [joint_prediction]
+                    lower_bound = decision.estimated_hit_rate
+                    candidate_body = adapter.candidate_batch_body(
+                        request_body, prefix, observed.assistant_message,
+                        tool_call_ids, predicted_outputs,
+                    )
+                    if any(len(output.encode("utf-8")) > 128 * 1024 for output in predicted_outputs):
+                        width = 0
+                    else:
+                        encoded = json.dumps(
+                            candidate_body, separators=(",", ":"),
+                            ensure_ascii=False, allow_nan=False,
+                        ).encode("utf-8")
+                        if len(encoded) > self.proxy.max_request_bytes:
+                            width = 0
+                        else:
+                            candidate_bodies[candidate_output_key] = candidate_body
+            except Exception:
+                decision = None
+                width = 0
+                selected = []
+                candidate_bodies.clear()
+        elif (
+            not parallel
+            and predictions
             and request_body.get("stream") is True
             and cap is not None
             and cap <= self.max_speculative_completion_tokens
         ):
             try:
                 decision = self.gate.choose_branch_width(
-                    call.name,
+                    calls[0].name,
                     predictions,
                     max_branches=self.max_speculative_branches,
                 )
@@ -338,17 +476,14 @@ class TurnAheadProxyCoordinator:
                     if len(prediction.output.encode("utf-8")) > 128 * 1024:
                         width = 0
                         break
+                    candidate_output_key = prediction.output
                     candidate_body = adapter.candidate_body(
                         request_body, prefix, observed, prediction.output
                     )
-                    try:
-                        encoded = json.dumps(
-                            candidate_body, separators=(",", ":"),
-                            ensure_ascii=False, allow_nan=False,
-                        ).encode("utf-8")
-                    except (TypeError, ValueError):
-                        width = 0
-                        break
+                    encoded = json.dumps(
+                        candidate_body, separators=(",", ":"),
+                        ensure_ascii=False, allow_nan=False,
+                    ).encode("utf-8")
                     if len(encoded) > self.proxy.max_request_bytes:
                         width = 0
                         break
@@ -358,9 +493,8 @@ class TurnAheadProxyCoordinator:
                     candidate_bodies.clear()
                 else:
                     selected = selected[:width]
-                    candidate_bodies = {
-                        item.output: candidate_bodies[item.output] for item in selected
-                    }
+                    candidate_bodies = {item.output: candidate_bodies[item.output] for item in selected}
+                    candidate_output_key = selected[0].output if selected else None
                     if decision.posterior_hit_std is not None:
                         lower_bound = decision.estimated_hit_rate
             except Exception:
@@ -371,8 +505,8 @@ class TurnAheadProxyCoordinator:
 
         pending = _PendingToolTurn(
             adapter=adapter,
-            call=call,
-            tool_call_id=observed.tool_call_id,
+            call=calls[0],
+            tool_call_id=tool_call_ids[0],
             assistant_message=copy.deepcopy(observed.assistant_message),
             request_body=copy.deepcopy(request_body),
             upstream_path=upstream_path,
@@ -381,7 +515,7 @@ class TurnAheadProxyCoordinator:
             header_fingerprint=self._header_fingerprint(headers),
             envelope_fingerprint=self._envelope_fingerprint(request_body),
             prefix_fingerprint=canonical_digest(prefix),
-            context_key=call.context_key,
+            context_key=context,
             created_at=time.perf_counter(),
             predictions=predictions,
             selected_predictions=selected,
@@ -391,6 +525,14 @@ class TurnAheadProxyCoordinator:
             completion_cap=cap,
             candidates={},
             candidate_bodies=candidate_bodies,
+            tool_calls=calls,
+            tool_call_ids=tool_call_ids,
+            call_predictions=call_predictions,
+            call_lower_bounds=call_lower_bounds,
+            predicted_outputs=predicted_outputs,
+            candidate_output_key=candidate_output_key,
+            gate_tool_name=gate_tool_name,
+            parallel=parallel,
             branch_count=width,
         )
         if width and (
@@ -408,14 +550,14 @@ class TurnAheadProxyCoordinator:
         if len(self._pending) >= self.max_pending_turns:
             oldest_key = min(self._pending, key=lambda item: self._pending[item].created_at)
             await self.discard(self._pending.pop(oldest_key))
-        self._pending[key] = pending
+        self._pending[id(pending)] = pending
         if width:
             self.stats["prefetch_attempts"] += width
-            for prediction in pending.selected_predictions:
-                candidate_body = pending.candidate_bodies[prediction.output]
-                pending.candidates[prediction.output] = self.proxy._start_prefetch(
-                    pending, prediction, candidate_body
-                )
+            prediction = pending.selected_predictions[0]
+            candidate_body = pending.candidate_bodies[pending.candidate_output_key]
+            pending.candidates[pending.candidate_output_key] = self.proxy._start_prefetch(
+                pending, prediction, candidate_body
+            )
 
     async def observe_tool_result(
         self,
@@ -425,47 +567,81 @@ class TurnAheadProxyCoordinator:
         upstream_path: str,
         now: float,
     ) -> tuple[str | None, bool, _PrefetchCandidate | None]:
-        """Learn the real output and return only an exactly reusable candidate."""
-        if self._auth_fingerprint(headers) != pending.auth_fingerprint:
+        """Learn all correlated results and return only an exact all-hit candidate."""
+        if self._auth_fingerprint(headers) != pending.auth_fingerprint or request_body is None:
             return None, False, None
-        output = (
-            pending.adapter.tool_result_content(request_body, pending.tool_call_id)
-            if request_body is not None else None
+        tool_call_ids = pending.tool_call_ids or (pending.tool_call_id,)
+        calls = pending.tool_calls or (pending.call,)
+        predictions = pending.call_predictions or tuple(
+            pending.predictions[:1] if pending.predictions else [None]
         )
-        if not isinstance(output, str):
+        lower_bounds = pending.call_lower_bounds or tuple(None for _ in calls)
+        observations = pending.adapter.tool_result_observations(request_body)
+        observed_by_id = {
+            call_id: canonicalize_pytest_output(observations[call_id])
+            for call_id in tool_call_ids if call_id in observations
+        }
+        self.stats["turns_observed"] += len(observed_by_id)
+        call_by_id = dict(zip(tool_call_ids, calls))
+        prediction_by_id = dict(zip(tool_call_ids, predictions))
+        lower_bound_by_id = dict(zip(tool_call_ids, lower_bounds))
+        for call_id, output in observed_by_id.items():
+            call = call_by_id[call_id]
+            prediction = prediction_by_id.get(call_id)
+            lower_bound = lower_bound_by_id.get(call_id)
+            try:
+                self.model.observe(call, output)
+            except Exception:
+                pass
+            if pending.parallel and prediction is not None:
+                try:
+                    self.auditor.observe(
+                        call.name, [prediction], output,
+                        selected_lower_bound=lower_bound,
+                        selected_hit=(output == prediction.output) if lower_bound is not None else None,
+                        context_key=call.context_key or "context-unavailable",
+                    )
+                except Exception:
+                    pass
+        outputs = pending.adapter.tool_result_outputs(request_body, tool_call_ids)
+        if outputs is None or len(observed_by_id) != len(tool_call_ids):
             return None, False, None
-        output = canonicalize_pytest_output(output)
-
+        outputs = tuple(canonicalize_pytest_output(output) for output in outputs)
         gap_ms = max(0.0, (now - pending.created_at) * 1000)
         pending.observed_gap_ms = gap_ms
-        self.stats["turns_observed"] += 1
-        try:
-            self.model.observe(pending.call, output)
-        except Exception:
-            pass
         if pending.branch_count == 0:
             try:
-                self.gate.record_tool_latency(pending.call.name, gap_ms)
-            except Exception:
-                pass
-        prediction_hit = output in {item.output for item in pending.predictions}
-        if pending.predictions:
-            try:
-                self.auditor.observe(
-                    pending.call.name,
-                    pending.selected_predictions or pending.predictions,
-                    output,
-                    selected_lower_bound=pending.selected_lower_bound,
-                    selected_hit=(output in {item.output for item in pending.selected_predictions})
-                    if pending.selected_lower_bound is not None else None,
-                    context_key=pending.context_key or "context-unavailable",
-                )
+                self.gate.record_tool_latency(pending.gate_tool_name or pending.call.name, gap_ms)
             except Exception:
                 pass
 
-        candidate = pending.candidates.get(output)
-        if candidate is None or request_body is None:
-            return output, prediction_hit, None
+        if pending.parallel:
+            all_outputs_match = all(
+                prediction is not None and output == prediction.output
+                for prediction, output in zip(predictions, outputs)
+            )
+            output_key = canonical_digest(list(outputs))
+        else:
+            output = outputs[0]
+            all_outputs_match = output in {item.output for item in pending.predictions}
+            output_key = output
+            if pending.predictions:
+                try:
+                    self.auditor.observe(
+                        pending.call.name,
+                        pending.selected_predictions or pending.predictions,
+                        output,
+                        selected_lower_bound=pending.selected_lower_bound,
+                        selected_hit=(output in {item.output for item in pending.selected_predictions})
+                        if pending.selected_lower_bound is not None else None,
+                        context_key=pending.context_key or "context-unavailable",
+                    )
+                except Exception:
+                    pass
+
+        candidate = pending.candidates.get(output_key)
+        if candidate is None:
+            return output_key, all_outputs_match, None
         try:
             expected_prefix_length = len(pending.request_body["messages"]) + 1
             actual_messages = request_body.get("messages")
@@ -475,8 +651,8 @@ class TurnAheadProxyCoordinator:
                 and canonical_digest(actual_messages[:expected_prefix_length])
                 == pending.prefix_fingerprint
             )
-            normalized_request = pending.adapter.normalized_tool_result_request(
-                request_body, pending.tool_call_id, canonicalize_pytest_output
+            normalized_request = pending.adapter.normalized_tool_result_batch(
+                request_body, tool_call_ids, canonicalize_pytest_output
             )
             reusable = (
                 normalized_request is not None
@@ -485,11 +661,15 @@ class TurnAheadProxyCoordinator:
                 and self._envelope_fingerprint(request_body) == pending.envelope_fingerprint
                 and prefix_matches
                 and canonical_digest(normalized_request)
-                == canonical_digest(pending.candidate_bodies[output])
+                == canonical_digest(pending.candidate_bodies[output_key])
+                and all_outputs_match
             )
         except (KeyError, TypeError, ValueError):
             reusable = False
-        return output, prediction_hit, candidate if reusable else None
+        if reusable:
+            pending.accepted_outputs = outputs
+            return output_key, True, candidate
+        return output_key, False, None
 
     async def finish_route(
         self,
@@ -498,8 +678,8 @@ class TurnAheadProxyCoordinator:
         hit: bool,
         output: str | None = None,
     ) -> None:
-        if hit and output is not None:
-            self.remember_session_rewrite(pending, output)
+        if hit and pending.accepted_outputs is not None:
+            self.remember_session_rewrite(pending, pending.accepted_outputs)
         if pending.branch_count:
             if hit:
                 self.stats["speculative_hits"] += 1
@@ -507,7 +687,7 @@ class TurnAheadProxyCoordinator:
                 self.stats["speculative_misses"] += 1
             try:
                 self.gate.record_telemetry(
-                    pending.call.name,
+                    pending.gate_tool_name or pending.call.name,
                     tool_latency_ms=pending.observed_gap_ms,
                     verified=hit,
                     prediction_latency_ms=pending.prediction_latency_ms,
@@ -613,6 +793,9 @@ class OpenAIChatCompletionsProxy:
         pending_ttl_seconds: float = 120.0,
         prefetch_ttl_ms: int = 10_000,
         max_session_rewrites: int = 512,
+        parallel_safe_tools: set[str] | frozenset[str] | None = None,
+        max_parallel_tools: int = 4,
+        parallel_failure_delta: float = 0.05,
         enabled_protocols: set[str] | frozenset[str] | None = None,
         adaptive_gate: AdaptiveSpeculationGate | None = None,
         bayesian_model: Any | None = None,
@@ -654,6 +837,13 @@ class OpenAIChatCompletionsProxy:
             raise ValueError("prefetch_ttl_ms must be a positive integer")
         if type(max_session_rewrites) is not int or max_session_rewrites < 1:
             raise ValueError("max_session_rewrites must be a positive integer")
+        if type(max_parallel_tools) is not int or not 2 <= max_parallel_tools <= 16:
+            raise ValueError("max_parallel_tools must be between 2 and 16")
+        if not 0 < parallel_failure_delta < 1:
+            raise ValueError("parallel_failure_delta must be between zero and one")
+        safe_tools = frozenset() if parallel_safe_tools is None else frozenset(parallel_safe_tools)
+        if any(not isinstance(name, str) or not name.strip() for name in safe_tools):
+            raise ValueError("parallel_safe_tools must contain non-empty tool names")
         protocols = frozenset({"openai", "anthropic"} if enabled_protocols is None else enabled_protocols)
         if not protocols or not protocols <= {"openai", "anthropic"}:
             raise ValueError("enabled_protocols must be a non-empty subset of openai and anthropic")
@@ -686,6 +876,9 @@ class OpenAIChatCompletionsProxy:
         self.max_prefetch_buffer_bytes = max_prefetch_buffer_bytes
         self.prefetch_ttl_seconds = prefetch_ttl_ms / 1000.0
         self.enabled_protocols = protocols
+        self.parallel_safe_tools = safe_tools
+        self.max_parallel_tools = max_parallel_tools
+        self.parallel_failure_delta = parallel_failure_delta
         self.backend_lifecycle_hook = backend_lifecycle_hook
         self._active_prefetches = 0
         self._prefetch_tasks: set[asyncio.Task[None]] = set()
@@ -705,6 +898,9 @@ class OpenAIChatCompletionsProxy:
             max_pending_turns=max_pending_turns,
             pending_ttl_seconds=pending_ttl_seconds,
             max_session_rewrites=max_session_rewrites,
+            parallel_safe_tools=self.parallel_safe_tools,
+            max_parallel_tools=self.max_parallel_tools,
+            parallel_failure_delta=self.parallel_failure_delta,
         )
 
     @property
