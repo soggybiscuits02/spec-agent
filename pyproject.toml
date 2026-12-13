@@ -12,6 +12,9 @@ license = { file = "LICENSE" }
 authors = [{ name = "soggysbiscuits02" }]
 dependencies = []
 
+[project.scripts]
+spec-agent = "spec_agent.cli:main"
+
 [project.optional-dependencies]
 test = ["pytest>=7.4", "pytest-asyncio>=0.21"]
 openai = ["openai>=1.0"]

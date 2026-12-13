@@ -60,7 +60,7 @@ For `execute_step_speculative` and `execute_step_adaptive`, an `OpenAICompatible
 
 ### Local HTTP gateway
 
-`SpecAgentHTTPServer` provides authenticated `GET /v1/health`, `GET /v1/budget`, and `POST /v1/step` routes. It binds to `127.0.0.1` by default, requires a bearer token on every route, rejects oversized bodies before reading them, and returns `429` when the configured step semaphore is full. It is a small local gateway, not a production internet-facing server: it has no TLS, and errors are sanitized.
+`SpecAgentHTTPServer` provides authenticated `GET /v1/health`, `GET /v1/budget`, and `POST /v1/step` routes. It binds to `127.0.0.1` by default, requires a bearer token on every route, rejects oversized bodies before reading them, and returns `429` when the configured step semaphore is full. It is a small local gateway, not a production internet-facing server: it has no TLS, and errors are sanitized. It is **not** an upstream `base_url` proxy. The separate OpenAI Chat Completions proxy below is a pass-through and does not call the agent engine.
 
 ```python
 from spec_agent.server import SpecAgentHTTPServer
@@ -77,6 +77,25 @@ await app.start()
 ```
 
 Send `POST /v1/step` JSON such as `{"history": [{"role":"user","content":"..."}], "mode":"adaptive"}`. The `mode` may be `adaptive`, `speculative`, or `sequential`. Step responses include updated history, elapsed time, verification, gate decision (adaptive mode), engine telemetry, and budget metrics when configured. Do not bind to a non-loopback interface without a separately reviewed network security layer.
+
+### OpenAI Chat Completions proxy (pass-through)
+
+After installing the package, run:
+
+```bash
+spec-agent serve --upstream https://api.openai.com/v1 --port 8787
+# In another shell, for a client that honors OPENAI_BASE_URL:
+export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+my-existing-agent
+```
+
+Or launch one compatible command with a temporary override:
+
+```bash
+spec-agent wrap --upstream https://api.openai.com/v1 -- my-existing-agent --existing-args
+```
+
+This first proxy slice supports only `POST .../chat/completions` over HTTP/1.1, binds to loopback only, forwards requests to the configured upstream, and streams upstream response bodies—including SSE—without buffering them. It rejects upstream redirects with a `Location` header. It does **not** speculate, change prompts, execute tools, or support Anthropic Messages/OpenAI Responses yet. Keep the provider API key in the environment/configuration expected by the child; the proxy forwards it only to the explicitly configured upstream and does not log it. `wrap` only sets `OPENAI_BASE_URL`; compatibility depends on the client honoring that variable and using Chat Completions. See the [transparent-proxy plan](docs/TRANSPARENT_PROXY_PLAN.md) for the protocol roadmap and limitations.
 
 `CalibrationAuditor` reports rolling multiclass Brier score, clipped surprise, and empirical selected-hit rate versus any supplied Cantelli bound. After a configurable minimum window it can make the adaptive router abstain for a tool/context when a Wilson lower bound on recent hits remains below the mean supplied lower bound. Optional `persistence_path` plus a `workspace_fingerprint` callback stores score records (not raw outcomes) in private atomic JSON and discards stale metrics when the digest changes. This is an operational guardrail using repeated sliding-window checks, not a proof of calibration or a statistically valid distribution-shift detector. `BayesianOutcomeModel` already offers separate opt-in atomic persistence for posterior counts keyed by context fingerprint.
 
