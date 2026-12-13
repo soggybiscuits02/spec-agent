@@ -38,7 +38,7 @@ where $T_c$ is tool-call generation, $T_e$ is real tool latency, and $T_r$ is co
 \[
 A=\max(T_e,T_s+T_{\hat r}).
 \]
-A hit costs $T_c+A+T_v+T_{\mathrm{oh}}$, where $T_v$ and $T_{\mathrm{oh}}$ are verification and orchestration overhead. A miss adds corrective work $T_{\mathrm{rb}}$.
+A hit costs $T_c+A+T_v+T_{\mathrm{oh}}$, where $T_v$ and $T_{\mathrm{oh}}$ are verification and orchestration overhead. The runtime starts target continuation only after a prediction exists. When the real tool finishes during a candidate continuation, verification runs immediately and mismatching local tasks are cancelled before correction. Let $D=\max(T_e,T_s)$ and $C_{\mathrm{eff}}$ be cancellation latency only if the candidate is still running at mismatch detection. A stage-model miss costs $T_c+D+\mathbf{1}[T_s\le T_e<T_s+T_{\hat r}]C_{\mathrm{eff}}+T_v+T_{\mathrm{oh}}+T_r$. Local asyncio cancellation does not prove that provider-side inference stops.
 
 \section{Abstract State Verification}
 
@@ -72,15 +72,11 @@ This proposition concerns equivalence to a sequential baseline using the same ca
 
 \section{Adaptive Cost Gate}
 
-For fixed point estimates, define $p$ as the observed acceptance rate and $T_{\mathrm{rb}}$ as extra correction work on a miss. Then
+For fixed point estimates and acceptance probability $p$, the expected cost is $pT_{\mathrm{hit}}+(1-p)T_{\mathrm{miss}}$. Writing $D=\max(T_e,T_s)$ and $C_{\mathrm{eff}}$ for cancellation delay only when the candidate is still in flight at mismatch detection gives
 \[
-\mathbb{E}[T_{\mathrm{STE}}]=T_c+A+T_v+T_{\mathrm{oh}}+(1-p)T_{\mathrm{rb}}.
+\mathbb{E}[T_{\mathrm{STE}}]=T_c+p(A+T_v+T_{\mathrm{oh}})+(1-p)(D+C_{\mathrm{eff}}+T_v+T_{\mathrm{oh}}+T_r).
 \]
-Consequently, the gate's break-even condition is
-\[
-T_e+T_r-A>T_v+T_{\mathrm{oh}}+(1-p)T_{\mathrm{rb}}.
-\]
-The implementation estimates tool, predictor, continuation, and miss-recovery latencies per tool and routes to a sequential fast path when its estimated saving is non-positive or acceptance confidence is below its configured floor. These are point estimates, not confidence bounds. Correlations among latency, output, and prediction success require a joint expectation for rigorous deployment analysis.
+The break-even condition is $T_e+T_r>pA+(1-p)(D+C_{\mathrm{eff}}+T_r)+T_v+T_{\mathrm{oh}}$. The adaptive gate uses a simplified per-tool point estimate of this stage model. It is not a confidence bound or deployment guarantee. Preemptive cancellation can avoid waiting for candidate completion after a mismatch, but does not prove misses are never slower than sequential execution: prediction delay, verification/orchestration, cancellation, resource contention, and provider-side work can still add cost.
 
 \section{Prototype and Benchmark Protocol}
 

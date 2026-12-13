@@ -10,3 +10,6 @@ htmlcov/
 
 # Local benchmark output
 benchmark.png
+
+# Optional, user-private online predictor state
+.spec_agent_cache/

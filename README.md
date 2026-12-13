@@ -6,9 +6,9 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Status](https://img.shields.io/badge/status-research_prototype-orange.svg)]()
 
-`spec-agent` is an experimental runtime that overlaps a predicted tool response and a target model's next continuation with the real tool call. A verification gate accepts or rejects the prediction; misses are recomputed using the real output. A hit can reduce one agent's critical-path wait when prediction plus continuation completes before the tool. It does not imply that the GPU would otherwise be idle—serving systems may schedule other requests—or guarantee a task-level speedup.
+`spec-agent` is an experimental runtime that races real tool execution against one or more predicted observations. Candidate continuations are launched only after predictions exist; once the real observation is available, losing local tasks are cancelled and the matching branch is retained, or corrected reasoning runs on the real result. Local asyncio cancellation does not prove provider-side inference stopped. A verified hit can reduce critical-path wait in favorable conditions; this does not imply that the GPU would otherwise be idle or guarantee task-level speedup.
 
-> **Honest scope:** this repository includes real subprocess benchmarks and an optional full live-model benchmark. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in tool trace is a measurement from one environment, and its replay predictor is a warm exact-output cache—not a learned world model. The runtime snapshots Python history; it does not implement provider KV-cache rollback.
+> **Honest scope:** this repository includes real subprocess benchmarks and an opt-in live-model pipeline runner. There are no sleep-based performance demos or claimed SWE-bench results. The checked-in trace is a tool-only measurement from one environment. An experimental Dirichlet-categorical predictor learns from actual observations only when supplied a caller-defined file fingerprint; the warm exact-output cache is separate. The runtime snapshots Python history; it does not implement automatic provider KV-cache rollback or engine-integrated transactional filesystem rollback. Optional generic control-plane hooks send caller-configured save/abort/restore requests, and tool helpers can check Git-visible read-only integrity or run a disposable workspace copy; neither is a provider guarantee or an OS security sandbox.
 
 ## How it works
 
@@ -48,6 +48,61 @@ pip install -e '.[openai]'      # Async OpenAI-compatible client
 pip install -e '.[benchmark]'   # matplotlib charts
 ```
 
+## Experimental safety and backend hooks
+
+`SubprocessTool(..., read_only_tools={...})` hashes tracked and non-ignored untracked Git-visible files before and after declared read-only commands. It raises `ReadOnlyViolationError` after detecting a change; it does not prevent the write or undo it. Cache/build paths are excluded by default and may be customized with `WorkspaceIntegrityGuard`.
+
+`WorkspaceSandbox(root)` creates a disposable copy, discards it on exit by default, and only synchronizes file changes when `sandbox.publish()` is called explicitly. `IsolatedToolRunner` provides the same behavior for registered subprocess builders; names in `publish_on_success` sync changes after an exit-code-zero command. This file sync is not a Git commit and is not globally atomic. The sandbox excludes `.git`, configured ephemeral paths, and unsafe symlinks; processes still run as the caller and are not isolated from the network, home directory, or other OS resources.
+
+For `execute_step_speculative` and `execute_step_adaptive`, an `OpenAICompatibleTarget` can dispatch early when streaming is enabled and the executor exposes `early_dispatch_safe_tools` (`SubprocessTool` derives this from read-only declarations; `IsolatedToolRunner` requires an explicit allowlist and rejects early-safe tools configured to publish). It waits for a structurally closed, valid top-level argument object, starts eligible work while the first-turn stream tail arrives, and validates the fully parsed final call before using its result. Adaptive mode still routes through the configured `AdaptiveSpeculationGate`; if it chooses sequential execution, the preflight is cancelled and the ordinary tool call runs. `IsolatedToolRunner` uses a disposable workspace copy, so stream-tail rejection cannot publish its file changes to the source workspace. Pending tasks are cancelled on invalid or mismatched tails; cancellation cannot undo completed operations outside the workspace or guarantee provider work stopped.
+
+`EpisodeBudgetController` can be passed to `SpeculativeAgentEngine(episode_budget_controller=...)` to latch adaptive routing into sequential mode after configured miss, branch, token-reservation, or cumulative miss wall-clock thresholds. A token budget fails closed unless the target adapter declares `max_completion_tokens`; `OpenAICompatibleTarget` sends this cap on its completion requests. Reservations are conservative and are not refunded. They bound candidate completion work only when the adapter enforces the cap, not provider billing or post-cancel work. See [runtime invariants](docs/PROOFS.md#lemma-10--episode-reservations-bound-adapter-enforced-speculative-completion-work).
+
+### Local HTTP gateway
+
+`SpecAgentHTTPServer` provides authenticated `GET /v1/health`, `GET /v1/budget`, and `POST /v1/step` routes. It binds to `127.0.0.1` by default, requires a bearer token on every route, rejects oversized bodies before reading them, and returns `429` when the configured step semaphore is full. It is a small local gateway, not a production internet-facing server: it has no TLS, and errors are sanitized. It is **not** an upstream `base_url` proxy. The separate OpenAI Chat Completions proxy below is a pass-through and does not call the agent engine.
+
+```python
+from spec_agent.server import SpecAgentHTTPServer
+
+app = SpecAgentHTTPServer(
+    engine,
+    tool_executor,
+    bearer_token="read-this-from-a-secret-store",
+    host="127.0.0.1",
+    port=8765,
+)
+await app.start()
+# Keep the owning asyncio task alive; call await app.close() during shutdown.
+```
+
+Send `POST /v1/step` JSON such as `{"history": [{"role":"user","content":"..."}], "mode":"adaptive"}`. The `mode` may be `adaptive`, `speculative`, or `sequential`. Step responses include updated history, elapsed time, verification, gate decision (adaptive mode), engine telemetry, and budget metrics when configured. Do not bind to a non-loopback interface without a separately reviewed network security layer.
+
+### OpenAI Chat Completions proxy (experimental turn-ahead)
+
+After installing the package, run:
+
+```bash
+spec-agent serve --upstream https://api.openai.com/v1 --port 8787
+# In another shell, for a client that honors OPENAI_BASE_URL:
+export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+my-existing-agent
+```
+
+Or launch one compatible command with a temporary override:
+
+```bash
+spec-agent wrap --upstream https://api.openai.com/v1 -- my-existing-agent --existing-args
+```
+
+The experimental proxy supports only `POST .../chat/completions` over HTTP/1.1 and binds to loopback. It streams ordinary upstream responses byte-for-byte (apart from hop-by-hop header handling) and rejects redirects with a `Location` header. It also passively observes strict, single-function-tool turns and may prefetch one continuation when it has a learned outcome, the caller requested streaming, and a completion-token cap is present. The proxy never executes tools. A candidate is used only after the following request matches the configured upstream path, request headers and envelope, exact assistant-message prefix, tool-call ID, and observed tool output. Output comparison uses the existing conservative pytest-output canonicalizer; it does not normalize conversation history. Unsupported shapes and mismatches go to the real upstream.
+
+Speculation is process-local and bounded by pending-turn, concurrent-prefetch, response-buffer, and completion-token limits. Candidate errors or misses before response headers are committed fall back to the real upstream; after candidate bytes are sent, HTTP cannot transparently switch responses, so a later stream failure closes the client stream. Speculation can add provider inference/token usage, and closing a local stream does not prove the remote provider stopped generation or billing. No general speedup or named harness compatibility claim is established; the client must honor `OPENAI_BASE_URL` and expose its Chat Completions tool loop. Anthropic Messages and OpenAI Responses are unsupported. Keep the provider API key in the environment/configuration expected by the child; the proxy forwards it only to the explicitly configured upstream and does not log it. `wrap` only sets `OPENAI_BASE_URL`. See the [transparent-proxy plan](docs/TRANSPARENT_PROXY_PLAN.md) for the protocol roadmap and limitations.
+
+`CalibrationAuditor` reports rolling multiclass Brier score, clipped surprise, and empirical selected-hit rate versus any supplied Cantelli bound. After a configurable minimum window it can make the adaptive router abstain for a tool/context when a Wilson lower bound on recent hits remains below the mean supplied lower bound. Optional `persistence_path` plus a `workspace_fingerprint` callback stores score records (not raw outcomes) in private atomic JSON and discards stale metrics when the digest changes. This is an operational guardrail using repeated sliding-window checks, not a proof of calibration or a statistically valid distribution-shift detector. `BayesianOutcomeModel` already offers separate opt-in atomic persistence for posterior counts keyed by context fingerprint.
+
+For supported deployments, `HttpBackendLifecycleHook` can POST a generic snapshot, abort, and restore contract to configured local control-plane endpoints. `OpenAICompatibleTarget(..., backend_lifecycle_hook=...)` sends an abort request when a streamed task is cancelled and a request ID was exposed by the stream (default extraction uses the chunk `id`; configure `request_id_extractor` if the backend uses a different identifier). Snapshot/restore are explicit caller operations. HTTP success proves only endpoint acknowledgement, not that GPU work stopped or KV state was restored; validate endpoint semantics for each server/version. See [`docs/ROADMAP_V5.md`](docs/ROADMAP_V5.md) for remaining integration gates.
+
 ## Run a real benchmark
 
 ### Real read-only tool benchmark (no model endpoint required)
@@ -72,10 +127,10 @@ export SPEC_AGENT_BASE_URL=http://localhost:8000/v1
 export SPEC_AGENT_API_KEY=EMPTY
 export SPEC_AGENT_TARGET_MODEL=your-target-model
 export SPEC_AGENT_WORLD_MODEL=your-world-model
-python benchmarks/benchmark_live_model.py --steps 10
+python benchmarks/benchmark_pipeline.py --steps 10 --branches 1
 ```
 
-The script runs real model requests and a fixed allowlist of repository commands in sequential, always-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled and uses ASV to pass canonical states to both target branches. It writes per-step timing, routing, verification, and available provider-usage counters to JSON. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
+The runner makes real model requests and runs a fixed allowlist of repository commands in sequential, preemptive-speculative, and adaptive-gate modes. It includes `pytest` with bytecode and pytest-cache writes disabled and uses ASV to pass canonical states to both target branches. The target streams by default and the report records per-step timing, verification, branch count, local cancellation duration, time-to-first-token/chunk counts, model usage where exposed, and adaptive routing. Use `--disable-streaming` for compatibility. `--include-stream-usage` requests a final usage chunk when supported; a cancelled stream may close before it arrives, so exact token counts can remain unavailable. `--branches K` (1–16) bounds concurrent outcomes; the OpenAI-compatible world model requests a JSON outcome list when K>1. Model-reported probabilities are uncalibrated suggestions, and every branch is verified against the real result. Adaptive width selection is enabled for a Bayesian predictor when the caller supplies per-branch compute-unit estimates; without them the gate caps adaptive routing at K=1. The current LLM-reported probabilities are not used as calibrated adaptive inputs. The benchmark is deliberately opt-in because it requires a running endpoint and may incur inference cost. No endpoint was assumed or called to produce the checked-in tool-only report.
 
 Benchmark methods, limitations, and reporting expectations are documented in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
 
@@ -143,29 +198,46 @@ history, elapsed, verified, decision = await engine.execute_step_adaptive(histor
 print(decision.reason, decision.expected_saving_ms, verified)
 ```
 
+### Online outcome predictor
+
+`BayesianOutcomeModel` is an optional in-memory categorical predictor. It learns only from actual tool results observed by the engine, keyed by the registered tool call and a caller-supplied context fingerprint. For filesystem-dependent calls, `WorkspaceFingerprint` hashes the dependencies you declare; a changed fingerprint evicts the old outcome support for that call. A cold key or unsafe/unreadable dependency abstains. This is not an LLM world model, general predictor, or calibrated quality guarantee.
+
+```python
+from spec_agent import BayesianOutcomeModel, SpeculativeAgentEngine, WorkspaceFingerprint
+
+fingerprint = WorkspaceFingerprint(
+    ".",
+    dependencies=lambda call: ["pyproject.toml", "src/spec_agent/core/engine.py"],
+)
+world_model = BayesianOutcomeModel(fingerprint, alpha=1.0)
+engine = SpeculativeAgentEngine(
+    target, world_model, max_speculative_branches=2,
+)
+```
+
+Declare all relevant dependencies for each tool. Missing dependencies can create stale predictions; overly broad dependencies reduce useful cache reuse and make hashing expensive. For a Git-visible digest, use `GitWorkspaceFingerprint(root)` and optionally set `persistence_path=".spec_agent_cache/bayesian_state.json"`. That digest includes HEAD, tracked diffs, and non-ignored untracked file contents; ignored files and external process inputs are not captured, and tracked workspace edits invalidate prior predictions for the call. By default, the model stores output text in process memory. Optional JSON persistence is explicit, atomic, and written with restrictive file permissions; the state may contain sensitive arguments and outputs, so choose a private ignored path and retention policy. Concurrent processes do not share a live in-memory posterior.
+
 ## Latency model
 
-Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` world-model latency, `T_r` target continuation latency, `T_v` verification/commit overhead, `T_oh` scheduling overhead, and `T_rb` extra corrective work on a miss. Define `A=max(T_e,T_s+T_{r,hat})`:
+Let `T_c` be tool-call generation time, `T_e` real tool latency, `T_s` prediction latency, `T_r_hat` candidate continuation latency, `T_r` corrected continuation latency, `T_v` verification cost, and `T_oh` orchestration cost. Let `D=max(T_e,T_s)` and `C_eff` be local cancellation delay only if the candidate is still in flight when a mismatch is detected. Then
 
 \[
-T_{seq}=T_c+T_e+T_r,\qquad
-T_{hit}=T_c+A+T_v+T_{oh},\qquad
-T_{miss}=T_c+A+T_v+T_{oh}+T_{rb}.
+T_{seq}=T_c+T_e+T_r,\quad
+T_{hit}=T_c+\max(T_e,T_s+T_{r,hat})+T_v+T_{oh},
 \]
-
-For fixed point estimates and acceptance probability `p`, the adaptive gate's break-even condition is
-
 \[
-T_e+T_r-A > T_v+T_{oh}+(1-p)T_{rb}.
+T_{miss}=T_c+D+C_{eff}+T_v+T_{oh}+T_r
 \]
 
-These equations assume ideal overlap and omit queuing, resource contention, cancellation, and provider overhead. Under deterministic target inference and identical accepted inputs, one-step continuation equivalence follows; this is conditional, not an unconditional zero-degradation guarantee. Full definitions, derivations, assumptions, and proofs are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
+under the stage-model assumptions in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md). Preemption can avoid waiting for doomed local continuation work, but does not guarantee misses are no slower than sequential: prediction delay, verification overhead, contention, and provider-side continuation after cancellation can still cost time or money. A `K`-branch tree can increase hit coverage but also multiplies concurrent inference and cancellation cost; no speedup follows merely from increasing `K`.
+
+These are conditional models, not an unconditional zero-degradation guarantee. Full derivations and assumptions are in [`docs/FORMAL_MODEL.md`](docs/FORMAL_MODEL.md); implementation invariants have separate [short proofs](docs/PROOFS.md).
 
 ## Repository map
 
 ```text
 src/spec_agent/
-  core/       async runtime, adaptive cost gate, verifier, history transactions
+  core/       async runtime, preemptive verification, bounded branches, Bayesian predictor, adaptive gate
   models/     model protocols and OpenAI-compatible target/world adapters
   tools/      guarded subprocess, replay cache, and opt-in pytest canonicalizer
 docs/         architecture, formal model/proofs, benchmark protocol

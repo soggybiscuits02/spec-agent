@@ -182,7 +182,7 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
     async def run():
         completions = FakeCompletions()
         client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-        target = OpenAICompatibleTarget(client, "target")
+        target = OpenAICompatibleTarget(client, "target", max_completion_tokens=17)
         completions.messages.append(SimpleNamespace(
             tool_calls=[SimpleNamespace(function=SimpleNamespace(
                 arguments='{"name":"git_head","arguments":{}}'
@@ -192,6 +192,7 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
         result = await target([{"role": "user", "content": "inspect"}])
         assert result == {"tool": "git_head", "args": {}}
         assert completions.requests[-1]["tool_choice"] == "required"
+        assert completions.requests[-1]["max_tokens"] == 17
 
         completions.messages.append(SimpleNamespace(tool_calls=None, content="done"))
         result = await target([
@@ -309,7 +310,7 @@ def test_adaptive_gate_uses_expected_cost_break_even_equation():
         verification_overhead_ms=1.0,
         known_fast_tools=set(),
     ).evaluate("quick")
-    assert fast.expected_saving_ms == approx(-238.0)
+    assert fast.expected_saving_ms == approx(-13.0)
     assert not fast.should_speculate
 
     heavy = AdaptiveSpeculationGate(
