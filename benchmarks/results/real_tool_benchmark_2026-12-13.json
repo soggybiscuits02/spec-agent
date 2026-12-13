@@ -1,0 +1,183 @@
+{
+  "benchmark": "real-read-only-subprocess-and-exact-replay-cache",
+  "measured_at_utc": "2026-12-13T05:25:49.168621+00:00",
+  "repository_root": ".",
+  "source_revision": "87d764d45b94b5a7d2ad6d531dfcf11ca3feb11f",
+  "working_tree_dirty": true,
+  "platform": "Linux-6.1.158+-x86_64-with-glibc2.36",
+  "python_version": "3.11.2",
+  "iterations_per_command_per_mode": 10,
+  "commands_are_read_only": true,
+  "artificial_delays": false,
+  "target_model_included": false,
+  "limitations": [
+    "This measures real subprocess latency and a warm exact-output cache, not a learned world model.",
+    "It excludes target-model call and continuation latency; it is not end-to-end agent speedup.",
+    "Commands and timings are specific to this repository and execution environment."
+  ],
+  "results": [
+    {
+      "tool": "git_status",
+      "argv": [
+        "git",
+        "status",
+        "--short",
+        "--branch"
+      ],
+      "runs_per_mode": 10,
+      "prediction_source": "cached output from one prior real command execution",
+      "prediction_matches": 10,
+      "prediction_accuracy": 1.0,
+      "output_sha256_values": [
+        "bd1b5ad6deeae7fdb3b9d4437f360bec991fab3401837557e43caf58abc7fdd7"
+      ],
+      "sequential_samples_seconds": [
+        0.002368649999993977,
+        0.0023490670000114733,
+        0.0021225849999950697,
+        0.002323278999995182,
+        0.0021921430000020337,
+        0.0021795330000031754,
+        0.00214823700002853,
+        0.0021253139999544146,
+        0.002084007999997084,
+        0.0021456110000031003
+      ],
+      "overlapped_samples_seconds": [
+        0.00231513599999289,
+        0.002161671000010301,
+        0.002013529999999264,
+        0.0022610350000036306,
+        0.002157137999972747,
+        0.0023043919999850004,
+        0.0024010810000163474,
+        0.0021338470000387133,
+        0.002222225000025446,
+        0.0021278260000485716
+      ],
+      "sequential_real_tool": {
+        "mean_seconds": 0.002203842699998404,
+        "median_seconds": 0.0021638850000158527,
+        "p95_seconds": 0.002368649999993977,
+        "min_seconds": 0.002084007999997084,
+        "max_seconds": 0.002368649999993977
+      },
+      "overlapped_real_tool_and_cache_lookup": {
+        "mean_seconds": 0.002209788100009291,
+        "median_seconds": 0.0021919480000178737,
+        "p95_seconds": 0.0024010810000163474,
+        "min_seconds": 0.002013529999999264,
+        "max_seconds": 0.0024010810000163474
+      }
+    },
+    {
+      "tool": "git_head",
+      "argv": [
+        "git",
+        "rev-parse",
+        "HEAD"
+      ],
+      "runs_per_mode": 10,
+      "prediction_source": "cached output from one prior real command execution",
+      "prediction_matches": 10,
+      "prediction_accuracy": 1.0,
+      "output_sha256_values": [
+        "cc033e69cebf606c1c69d7e272440c5e3cace8c73ad4e921a17983c4384df534"
+      ],
+      "sequential_samples_seconds": [
+        0.0016458840000268538,
+        0.001683025000033922,
+        0.002099263999980394,
+        0.0018417709999880572,
+        0.0021060430000261476,
+        0.0016349370000057206,
+        0.0018835080000485505,
+        0.0019727029999785373,
+        0.0020254770000178723,
+        0.0017458190000070317
+      ],
+      "overlapped_samples_seconds": [
+        0.0017643479999946976,
+        0.0018271420000246508,
+        0.0017917579999675581,
+        0.0017643620000171722,
+        0.0015338430000042536,
+        0.0019089910000502641,
+        0.002075015999992047,
+        0.0019055519999824355,
+        0.0017668200000002798,
+        0.0019512040000222441
+      ],
+      "sequential_real_tool": {
+        "mean_seconds": 0.0018638431000113087,
+        "median_seconds": 0.0018626395000183038,
+        "p95_seconds": 0.0021060430000261476,
+        "min_seconds": 0.0016349370000057206,
+        "max_seconds": 0.0021060430000261476
+      },
+      "overlapped_real_tool_and_cache_lookup": {
+        "mean_seconds": 0.0018289036000055602,
+        "median_seconds": 0.0018094499999961045,
+        "p95_seconds": 0.002075015999992047,
+        "min_seconds": 0.0015338430000042536,
+        "max_seconds": 0.002075015999992047
+      }
+    },
+    {
+      "tool": "source_files",
+      "argv": [
+        "find",
+        "src/spec_agent",
+        "-type",
+        "f",
+        "-name",
+        "*.py"
+      ],
+      "runs_per_mode": 10,
+      "prediction_source": "cached output from one prior real command execution",
+      "prediction_matches": 10,
+      "prediction_accuracy": 1.0,
+      "output_sha256_values": [
+        "707aee65cb16c9990e2e7715871b59f2351007d535f966ffde436b1f6a9a92b1"
+      ],
+      "sequential_samples_seconds": [
+        0.0018204590000436838,
+        0.0017836160000115342,
+        0.0018504789999838067,
+        0.0014169019999599186,
+        0.0016191369999773997,
+        0.00180309400002443,
+        0.0015522420000024795,
+        0.0014535770000065895,
+        0.0016425720000370347,
+        0.0013832219999585504
+      ],
+      "overlapped_samples_seconds": [
+        0.0018218770000544282,
+        0.0017486790000020846,
+        0.00164904299998625,
+        0.0017684470000176589,
+        0.0017843489999904705,
+        0.0017640270000356395,
+        0.0014593379999610079,
+        0.0017389710000088598,
+        0.0015117909999844414,
+        0.0016706509999835362
+      ],
+      "sequential_real_tool": {
+        "mean_seconds": 0.0016325300000005426,
+        "median_seconds": 0.0016308545000072172,
+        "p95_seconds": 0.0018504789999838067,
+        "min_seconds": 0.0013832219999585504,
+        "max_seconds": 0.0018504789999838067
+      },
+      "overlapped_real_tool_and_cache_lookup": {
+        "mean_seconds": 0.0016917173000024377,
+        "median_seconds": 0.0017438250000054722,
+        "p95_seconds": 0.0018218770000544282,
+        "min_seconds": 0.0014593379999610079,
+        "max_seconds": 0.0018218770000544282
+      }
+    }
+  ]
+}
