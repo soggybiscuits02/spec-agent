@@ -90,6 +90,23 @@ The Responses adapter is limited to stateless `input` histories; requests using 
 
 The checked-in report\footnote{\url{../benchmarks/results/real_tool_benchmark_2026-12-13.md}} measures real subprocesses in one environment, including a pytest suite. A warm cache is used as a predictor baseline. In the captured trace, pytest had a 246.851 ms sequential median and a 247.672 ms tool-plus-cache median; raw output matched 6/10 runs and duration-only canonical output matched 10/10. The coarser outcome-count comparator also matched 10/10 but is not used by the runtime verifier. The overlap measurement excludes target-model calls and has no confidence interval. It must not be interpreted as an end-to-end STE speedup or a learned-model accuracy result.
 
+A separate deterministic localhost ablation\footnote{\url{../benchmarks/results/ablation_2026-12-13.md}} drives real HTTP/SSE requests through the proxy using a synthetic warm pytest-like outcome (duration changes, canonical state fixed) and a high-entropy git-diff-like outcome (state changes each turn). It checks exact equality between the speculative request input sent upstream and the matching prefix in the upstream request at the t+2 follow-up after an accepted splice. The captured 8-stable/6-volatile trace is:
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+Configuration & Stable hits / guesses & Volatile hits / guesses & Wasted branches & t+2 upstream prefix match \\
+\midrule
+Full & 8/8 & 0/0 & 0 & 8/8 (100\%) \\
+No ASV & 0/3 & 0/0 & 3 & N/A (no accepted hit) \\
+No gate & 8/8 & 0/3 & 3 & 8/8 (100\%) \\
+No rewrite & 8/8 & 0/0 & 0 & 0/8 (0\%) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These are controlled protocol counts, not live-model measurements. The deterministic prior contains 100 repeats of the stable canonical result and 12 distinct volatile outcomes; the same episode miss budget applies in each condition. The gate admits stable predictions and abstains on the volatile posterior in this fixture; bypassing the gate spends three volatile branches before the configured consecutive-miss lockout. Disabling ASV turns the duration variation into a raw-string mismatch, while disabling history rewriting preserves hit verification but breaks exact t+2 upstream prefix identity. This experiment measures neither live-LLM latency nor speedup, provider-side cancellation, or task quality.
+
 The opt-in `benchmarks/benchmark_proxy_live.py` runner requires an explicit endpoint and supports OpenAI and Anthropic protocols, passthrough/speculative/both modes, and bounded step counts. It reports round-trip latency, client-observed next-turn SSE TTFT, proxy hit/miss/abort counters, calibration diagnostics, and wasted-branch budget usage. Its allowlisted local tool executor accepts only `git status`, `find`, and `pytest -q`. This live runner has not been used for the reported evaluation; no live-model speedup or splice-latency claim is made. A proper evaluation should report raw traces, model and serving versions, hit/miss costs, tail latency, task quality, and inference spend on a representative agent benchmark.
 
 \section{Limitations and Research Plan}

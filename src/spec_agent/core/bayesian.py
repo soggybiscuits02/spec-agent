@@ -187,8 +187,9 @@ class BayesianOutcomeModel:
     ``persistence_path`` is opt-in because output strings and tool arguments
     can contain secrets. Persisted state uses restrictive file modes and atomic
     replacement; callers remain responsible for choosing a private path and
-    retention policy. The model does not synchronize a live in-memory cache
-    across processes or prove exchangeability/calibration of observations.
+    retention policy. Cross-process persistence merges pending observation
+    deltas under a private advisory lock and refreshes newer disk snapshots;
+    it does not prove exchangeability/calibration of observations.
     """
 
     SCHEMA_VERSION = 1
@@ -200,6 +201,7 @@ class BayesianOutcomeModel:
         alpha: float = 1.0,
         canonicalize: Callable[[str], str] | None = None,
         persistence_path: str | Path | None = None,
+        workspace_fingerprint: str | Callable[[], str | None] | None = None,
         max_state_bytes: int = 32 * 1024 * 1024,
         max_entries: int = 10000,
     ) -> None:
@@ -211,11 +213,15 @@ class BayesianOutcomeModel:
         self.alpha = alpha
         self.canonicalize = canonicalize or (lambda output: output)
         self.persistence_path = Path(persistence_path).expanduser().resolve() if persistence_path else None
+        self._workspace_fingerprint_provider = workspace_fingerprint
+        self._workspace_scope_configured = workspace_fingerprint is not None
+        self._workspace_scope = self._current_workspace_fingerprint()
+        self._state_signature: tuple[int, int, int] | None = None
         self.max_state_bytes = max_state_bytes
         self.max_entries = max_entries
         self._active_context: dict[str, str] = {}
         self._counts: dict[tuple[str, str], Counter[str]] = {}
-        self._dirty_counts: Counter[tuple[str, str, str]] = Counter()
+        self._pending_deltas: Counter[tuple[str, str, str]] = Counter()
         self._pending_invalidations: set[str] = set()
         self._thread_lock = threading.RLock()
         if self.persistence_path is not None:
@@ -240,23 +246,44 @@ class BayesianOutcomeModel:
         try:
             try:
                 import fcntl
-            except ImportError:
-                with self._thread_lock:
-                    yield
-            else:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except ImportError as exc:
+                raise RuntimeError("persistent Bayesian state requires fcntl.flock support") from exc
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 
-    def _read_state_unlocked(self) -> dict[tuple[str, str], Counter[str]]:
+    def _current_workspace_fingerprint(self) -> str | None:
+        provider = self._workspace_fingerprint_provider
+        if provider is None:
+            return None
+        if isinstance(provider, str):
+            return provider or None
+        try:
+            value = provider()
+        except Exception:
+            return None
+        return value if isinstance(value, str) and value else None
+
+    def _current_state_signature(self) -> tuple[int, int, int] | None:
+        if self.persistence_path is None:
+            return None
+        try:
+            metadata = self.persistence_path.stat()
+        except FileNotFoundError:
+            return None
+        return metadata.st_mtime_ns, metadata.st_ino, metadata.st_size
+
+    def _read_state_unlocked(
+        self,
+    ) -> tuple[dict[tuple[str, str], Counter[str]], str | None]:
         assert self.persistence_path is not None
         path = self.persistence_path
         if not path.exists():
-            return {}
+            return {}, None
         metadata = path.stat()
         if stat.S_IMODE(metadata.st_mode) & 0o077:
             raise PermissionError("Bayesian state file must not be accessible by group or other users")
@@ -270,6 +297,11 @@ class BayesianOutcomeModel:
             raise ValueError("Bayesian state root must be an object")
         if payload.get("schema_version") != self.SCHEMA_VERSION or payload.get("alpha") != self.alpha:
             raise ValueError("Bayesian state schema or alpha does not match this model")
+        workspace_fingerprint = payload.get("workspace_fingerprint")
+        if workspace_fingerprint is not None and (
+            not isinstance(workspace_fingerprint, str) or not workspace_fingerprint
+        ):
+            raise ValueError("Bayesian state workspace_fingerprint is malformed")
         entries = payload.get("entries")
         if not isinstance(entries, list) or len(entries) > self.max_entries:
             raise ValueError("Bayesian state entry count is invalid")
@@ -295,77 +327,135 @@ class BayesianOutcomeModel:
                     raise ValueError("Bayesian state contains duplicate entries")
                 seen_contexts[call_key] = context
                 loaded[key] = counts
-        return loaded
+        return loaded, workspace_fingerprint
 
     def _load_persisted(self) -> None:
         assert self.persistence_path is not None
-        with self._file_lock():
-            self._counts = self._read_state_unlocked()
+        with self._thread_lock, self._file_lock():
+            loaded, disk_workspace = self._read_state_unlocked()
+            if (
+                not (self._workspace_scope_configured and self._workspace_scope is None)
+                and disk_workspace == self._workspace_scope
+            ):
+                self._counts = loaded
+            else:
+                self._counts = {}
             self._active_context = {call_key: context for call_key, context in self._counts}
+            self._state_signature = self._current_state_signature()
+
+    def _refresh_persisted_if_changed_locked(self) -> None:
+        """Merge a newer disk snapshot with this process's still-unflushed deltas."""
+        current_scope = self._current_workspace_fingerprint()
+        if current_scope != self._workspace_scope:
+            self._counts.clear()
+            self._active_context.clear()
+            self._pending_deltas.clear()
+            self._pending_invalidations.clear()
+            self._workspace_scope = current_scope
+            self._state_signature = None
+        if self.persistence_path is None:
+            return
+        if self._workspace_scope_configured and self._workspace_scope is None:
+            # An unavailable workspace digest is a fail-closed state: do not
+            # load or publish observations that cannot be isolated safely.
+            self._counts.clear()
+            self._active_context.clear()
+            self._state_signature = self._current_state_signature()
+            return
+        signature = self._current_state_signature()
+        if signature == self._state_signature:
+            return
+        with self._file_lock():
+            loaded, disk_workspace = self._read_state_unlocked()
+            if disk_workspace != self._workspace_scope:
+                loaded = {}
+            if self._pending_invalidations:
+                loaded = {
+                    key: value for key, value in loaded.items()
+                    if key[0] not in self._pending_invalidations
+                }
+            for (call_key, context, output), increment in self._pending_deltas.items():
+                loaded.setdefault((call_key, context), Counter())[output] += increment
+            self._counts = loaded
+            self._active_context = {call_key: context for call_key, context in loaded}
+            self._state_signature = self._current_state_signature()
 
     def _persist(self) -> None:
         if self.persistence_path is None:
             return
-        path = self.persistence_path
-        with self._file_lock():
-            merged = self._read_state_unlocked()
-            if self._pending_invalidations:
-                merged = {
-                    key: value for key, value in merged.items()
-                    if key[0] not in self._pending_invalidations
-                }
-            for (call_key, context, output), increment in self._dirty_counts.items():
-                merged.setdefault((call_key, context), Counter())[output] += increment
-            contexts: dict[str, str] = {}
-            for call_key, context in merged:
-                previous = contexts.get(call_key)
-                if previous is not None and previous != context:
-                    raise ValueError("concurrent persisted states disagree on workspace context")
-                contexts[call_key] = context
-            if len(merged) > self.max_entries:
-                keep = sorted(merged)[-self.max_entries:]
-                merged = {key: merged[key] for key in keep}
-            entries = [
-                {
-                    "call_key": call_key,
-                    "context": context,
-                    "outputs": dict(sorted(counts.items())),
-                }
-                for (call_key, context), counts in sorted(merged.items())
-            ]
-            payload = json.dumps(
-                {"schema_version": self.SCHEMA_VERSION, "alpha": self.alpha, "entries": entries},
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-                allow_nan=False,
-            ).encode("utf-8")
-            if len(payload) > self.max_state_bytes:
-                raise ValueError("updated Bayesian state exceeds max_state_bytes")
-            descriptor, temporary_name = tempfile.mkstemp(
-                prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-            )
-            try:
-                os.fchmod(descriptor, 0o600)
-                with os.fdopen(descriptor, "wb") as destination:
-                    destination.write(payload)
-                    destination.flush()
-                    os.fsync(destination.fileno())
-                os.replace(temporary_name, path)
-                directory_fd = os.open(path.parent, os.O_RDONLY)
+        with self._thread_lock:
+            self._refresh_persisted_if_changed_locked()
+            if self._workspace_scope_configured and self._workspace_scope is None:
+                return
+            path = self.persistence_path
+            with self._file_lock():
+                disk_counts, disk_workspace = self._read_state_unlocked()
+                merged = disk_counts if disk_workspace == self._workspace_scope else {}
+                if self._pending_invalidations:
+                    merged = {
+                        key: value for key, value in merged.items()
+                        if key[0] not in self._pending_invalidations
+                    }
+                for (call_key, context, output), increment in self._pending_deltas.items():
+                    merged.setdefault((call_key, context), Counter())[output] += increment
+                contexts: dict[str, str] = {}
+                for call_key, context in merged:
+                    previous = contexts.get(call_key)
+                    if previous is not None and previous != context:
+                        raise ValueError("concurrent persisted states disagree on workspace context")
+                    contexts[call_key] = context
+                if len(merged) > self.max_entries:
+                    keep = sorted(merged)[-self.max_entries:]
+                    merged = {key: merged[key] for key in keep}
+                entries = [
+                    {
+                        "call_key": call_key,
+                        "context": context,
+                        "outputs": dict(sorted(counts.items())),
+                    }
+                    for (call_key, context), counts in sorted(merged.items())
+                ]
+                payload = json.dumps(
+                    {
+                        "schema_version": self.SCHEMA_VERSION,
+                        "alpha": self.alpha,
+                        "workspace_fingerprint": self._workspace_scope,
+                        "entries": entries,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                ).encode("utf-8")
+                if len(payload) > self.max_state_bytes:
+                    raise ValueError("updated Bayesian state exceeds max_state_bytes")
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+                )
                 try:
-                    os.fsync(directory_fd)
+                    os.fchmod(descriptor, 0o600)
+                    with os.fdopen(descriptor, "wb") as destination:
+                        destination.write(payload)
+                        destination.flush()
+                        os.fsync(destination.fileno())
+                    os.replace(temporary_name, path)
+                    directory_fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
                 finally:
-                    os.close(directory_fd)
-            finally:
-                if os.path.exists(temporary_name):
-                    os.unlink(temporary_name)
-            self._counts = merged
-            self._active_context = {call_key: context for call_key, context in merged}
-            self._dirty_counts.clear()
-            self._pending_invalidations.clear()
+                    if os.path.exists(temporary_name):
+                        os.unlink(temporary_name)
+                self._counts = merged
+                self._active_context = {call_key: context for call_key, context in merged}
+                self._pending_deltas.clear()
+                self._pending_invalidations.clear()
+                self._state_signature = self._current_state_signature()
 
     def _key(self, call: CallLike) -> tuple[str, str] | None:
+        with self._thread_lock:
+            self._refresh_persisted_if_changed_locked()
         call_key = self._call_key(call)
         context = self.context_fingerprint(call)
         if not isinstance(context, str) or not context:
@@ -387,8 +477,9 @@ class BayesianOutcomeModel:
         canonical = self.canonicalize(output)
         if not isinstance(canonical, str):
             raise TypeError("canonicalize must return a string")
-        self._counts.setdefault(key, Counter())[canonical] += 1
-        self._dirty_counts[(key[0], key[1], canonical)] += 1
+        with self._thread_lock:
+            self._counts.setdefault(key, Counter())[canonical] += 1
+            self._pending_deltas[(key[0], key[1], canonical)] += 1
         self._persist()
 
     def posterior_outcomes(self, call: CallLike, top_k: int = 1) -> list[OutcomePrediction]:
@@ -436,7 +527,7 @@ class BayesianOutcomeModel:
         call_keys = set(self._active_context)
         self._counts.clear()
         self._active_context.clear()
-        self._dirty_counts.clear()
+        self._pending_deltas.clear()
         self._pending_invalidations.update(call_keys)
         if self.persistence_path is not None:
             self._persist()
