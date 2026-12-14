@@ -84,7 +84,8 @@ class VerificationGate:
         if selected is VerificationMode.EXACT:
             return spec_out == real_out
         if selected is VerificationMode.PREFIX:
-            return real_out.startswith(spec_out)
+            # Empty predictions carry no evidence and must not match every output.
+            return bool(spec_out) and real_out.startswith(spec_out)
         if selected is VerificationMode.JSON:
             try:
                 speculative = json.loads(spec_out)

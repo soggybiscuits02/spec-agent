@@ -12,6 +12,26 @@ from spec_agent.tools.subprocess import SubprocessTool
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process-group teardown test requires POSIX")
+def test_uncollected_return_code_is_not_reported_as_success(tmp_path: Path, monkeypatch):
+    async def run() -> None:
+        class UncollectedProcess:
+            returncode = None
+
+            async def communicate(self):
+                return b"done\n", b""
+
+        async def fake_create_subprocess_exec(*_args, **_kwargs):
+            return UncollectedProcess()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+        tool = SubprocessTool({"probe": lambda _args: ["ignored"]}, cwd=tmp_path)
+        output = await tool(ToolCall("probe", {}))
+        assert "exit_code: -1" in output
+        assert "exit_code: 0" not in output
+
+    asyncio.run(run())
+
+
 def test_cancelling_subprocess_tool_kills_child_process_group(tmp_path: Path):
     async def run() -> None:
         spawned = tmp_path / "spawned.pid"

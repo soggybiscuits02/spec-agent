@@ -123,7 +123,7 @@ class SubprocessTool:
         stderr = self._decode_bounded(stderr_bytes)
         result = CommandResult(
             argv=argv,
-            returncode=process.returncode or 0,
+            returncode=-1 if process.returncode is None else process.returncode,
             stdout=stdout,
             stderr=stderr,
             elapsed_seconds=loop.time() - started,

@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -82,7 +83,11 @@ class GitWorkspaceFingerprint:
     a process can observe: ignored files, environment variables, external
     services, submodule working-tree contents, and other runtime state are not
     included. If Git commands fail, data exceeds configured limits, or a
-    submodule is dirty, the call returns ``None`` so predictors abstain.
+    submodule is dirty, the call returns ``None`` so predictors abstain. A
+    ``ttl_seconds`` controls digest reuse (one second by default). A positive
+    value admits a bounded stale-context window; verified output matching still
+    gates candidate reuse, but deployments with rapidly changing workspaces can
+    set it to zero to force a fresh digest on every call.
     """
 
     def __init__(
@@ -92,15 +97,22 @@ class GitWorkspaceFingerprint:
         timeout_seconds: float = 5.0,
         max_snapshot_bytes: int = 128 * 1024 * 1024,
         max_file_bytes: int = 32 * 1024 * 1024,
+        ttl_seconds: float = 1.0,
     ) -> None:
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         if max_snapshot_bytes < 1 or max_file_bytes < 1:
             raise ValueError("snapshot size limits must be positive")
+        if not math.isfinite(ttl_seconds) or ttl_seconds < 0:
+            raise ValueError("ttl_seconds must be finite and non-negative")
         self.root = Path(root).resolve()
         self.timeout_seconds = timeout_seconds
         self.max_snapshot_bytes = max_snapshot_bytes
         self.max_file_bytes = max_file_bytes
+        self.ttl_seconds = ttl_seconds
+        self._cache_lock = threading.Lock()
+        self._cached_fingerprint: str | None = None
+        self._cached_at = 0.0
 
     def _git(self, *args: str) -> bytes | None:
         try:
@@ -118,6 +130,22 @@ class GitWorkspaceFingerprint:
         return result.stdout
 
     def __call__(self, _call: CallLike | None = None) -> str | None:
+        if self.ttl_seconds > 0:
+            now = time.monotonic()
+            with self._cache_lock:
+                if (
+                    self._cached_fingerprint is not None
+                    and now - self._cached_at < self.ttl_seconds
+                ):
+                    return self._cached_fingerprint
+        fingerprint = self._compute(_call)
+        if fingerprint is not None and self.ttl_seconds > 0:
+            with self._cache_lock:
+                self._cached_fingerprint = fingerprint
+                self._cached_at = time.monotonic()
+        return fingerprint
+
+    def _compute(self, _call: CallLike | None = None) -> str | None:
         head = self._git("rev-parse", "HEAD")
         diff = self._git("diff", "--no-ext-diff", "--binary", "HEAD", "--")
         untracked = self._git("ls-files", "--others", "--exclude-standard", "-z")

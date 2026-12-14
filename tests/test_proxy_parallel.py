@@ -203,6 +203,7 @@ async def test_parallel_cold_to_warm_batch_learns_and_splices_only_all_hit(proto
     proxy = await OpenAIChatCompletionsProxy(
         f"http://127.0.0.1:{upstream_port}/v1", port=0,
         parallel_safe_tools={"read"}, bayesian_model=model,
+        max_prefetch_branches=2,
         adaptive_gate=_batch_gate(), prefetch_ready_timeout_seconds=0.5,
     ).start()
     try:
@@ -222,6 +223,7 @@ async def test_parallel_cold_to_warm_batch_learns_and_splices_only_all_hit(proto
         assert b"continued" in second_continuation
         assert calls["continuations"] == 2
         assert proxy.coordinator.summary()["speculative_hits"] == 1
+        assert proxy.coordinator.summary()["prefetch_attempts"] == 1  # parallel lane stays K=1
         assert proxy.coordinator.summary()["session_rewrites"] == 1
         assert sum(map(len, model.observations.values())) == 4
     finally:

@@ -347,9 +347,12 @@ class WorkspaceSandbox:
 class IsolatedToolRunner:
     """Run registered commands in disposable workspace copies.
 
-    By default all modifications are discarded. Names listed in
-    ``publish_on_success`` explicitly synchronize successful command changes
-    back to the source workspace; this is a file sync, not a Git commit.
+    By default mutating-tool calls run in disposable workspace copies and are
+    discarded. ``read_only_tools`` take a zero-copy path against the source and
+    receive before/after Git-visible integrity checks. Set
+    ``use_disposable_workspace=False`` only when direct execution is intended;
+    names listed in ``publish_on_success`` explicitly synchronize successful
+    sandbox changes and this file sync is not a Git commit.
     """
 
     def __init__(
@@ -358,7 +361,9 @@ class IsolatedToolRunner:
         *,
         cwd: str | Path,
         publish_on_success: Sequence[str] = (),
+        read_only_tools: Sequence[str] = (),
         early_dispatch_safe_tools: Sequence[str] = (),
+        use_disposable_workspace: bool = True,
         timeout_seconds: float = 30.0,
         max_output_bytes: int = 1_000_000,
         max_file_bytes: int = 128 * 1024 * 1024,
@@ -367,13 +372,23 @@ class IsolatedToolRunner:
         self.root = Path(cwd).resolve()
         self.command_builders = dict(command_builders)
         self.publish_on_success = frozenset(publish_on_success)
+        self.read_only_tools = frozenset(read_only_tools)
         unknown = self.publish_on_success - self.command_builders.keys()
+        unknown_read_only = self.read_only_tools - self.command_builders.keys()
         if unknown:
             raise ValueError(f"publish_on_success includes unknown tools: {sorted(unknown)}")
-        self.early_dispatch_safe_tools = frozenset(early_dispatch_safe_tools)
+        if unknown_read_only or self.read_only_tools & self.publish_on_success:
+            raise ValueError("read-only tools must be registered and cannot publish changes")
+        self.use_disposable_workspace = bool(use_disposable_workspace)
+        requested_early = frozenset(early_dispatch_safe_tools)
+        self.early_dispatch_safe_tools = requested_early | self.read_only_tools
         unknown_early = self.early_dispatch_safe_tools - self.command_builders.keys()
         if unknown_early or self.early_dispatch_safe_tools & self.publish_on_success:
             raise ValueError("early-dispatch tools must be registered and cannot publish workspace changes")
+        if not self.use_disposable_workspace and self.early_dispatch_safe_tools - self.read_only_tools:
+            raise ValueError(
+                "early-dispatch tools must be read-only when disposable workspaces are disabled"
+            )
         self.timeout_seconds = timeout_seconds
         self.max_output_bytes = max_output_bytes
         self.max_file_bytes = max_file_bytes
@@ -383,6 +398,20 @@ class IsolatedToolRunner:
         if tool_call.name not in self.command_builders:
             raise ValueError(f"unregistered tool: {tool_call.name}")
         from spec_agent.tools.subprocess import SubprocessTool
+
+        if tool_call.name in self.read_only_tools or not self.use_disposable_workspace:
+            # Declared read-only calls avoid repository copying, but are still
+            # post-checked by SubprocessTool's Git-visible integrity digest.
+            runner = SubprocessTool(
+                {tool_call.name: self.command_builders[tool_call.name]},
+                cwd=self.root,
+                timeout_seconds=self.timeout_seconds,
+                max_output_bytes=self.max_output_bytes,
+                read_only_tools=(
+                    (tool_call.name,) if tool_call.name in self.read_only_tools else ()
+                ),
+            )
+            return await runner(tool_call)
 
         with WorkspaceSandbox(
             self.root,

@@ -71,6 +71,29 @@ def test_session_rewrite_requires_auth_prefix_protocol_and_tool_call_id():
     assert proxy.coordinator.rewrite_session_history(request, AUTH, OPENAI_FORMAT) == 1
 
 
+def test_cross_auth_pending_lane_is_never_taken_even_with_colliding_tool_call_id():
+    proxy = OpenAIChatCompletionsProxy("http://127.0.0.1:1/v1")
+    credential_a = [("Authorization", "Bearer client-A")]
+    credential_b = [("Authorization", "Bearer client-B")]
+    pending_request = {"messages": PREFIX, "stream": False}
+    pending = SimpleNamespace(
+        auth_fingerprint=proxy.coordinator._auth_fingerprint(credential_a),
+        adapter=OPENAI_FORMAT,
+        tool_call_id="call-one",
+        tool_call_ids=("call-one",),
+        request_body=pending_request,
+    )
+    proxy.coordinator._pending[1] = pending
+    followup = {
+        "messages": PREFIX + [{"role": "tool", "tool_call_id": "call-one", "content": "secret result"}],
+        "stream": False,
+    }
+
+    assert proxy.coordinator.take_pending(followup, credential_b, OPENAI_FORMAT) is None
+    assert 1 in proxy.coordinator._pending
+    assert proxy.coordinator.take_pending(followup, credential_a, OPENAI_FORMAT) is pending
+
+
 def test_anthropic_nonstream_observer_accepts_single_and_parallel_tool_uses():
     observer = AnthropicMessagesResponseObserver(stream_requested=False)
     response = {

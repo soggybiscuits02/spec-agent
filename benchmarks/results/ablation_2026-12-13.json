@@ -1,8 +1,38 @@
 {
   "benchmark": "deterministic localhost HTTP/SSE protocol ablation",
+  "bimodal_comparison": {
+    "extra_candidate_branches": 12,
+    "extra_losing_sibling_branches": 12,
+    "hit_rate_recovery": 0.5,
+    "multi_branch": {
+      "budget_wasted_branches": 12,
+      "candidate_branches_launched": 24,
+      "guessed_turns": 12,
+      "hit_rate": 1.0,
+      "hits": 12,
+      "losing_sibling_branches": 12,
+      "max_branches": 2,
+      "misses": 0,
+      "turns": 12,
+      "wasted_branches": 12
+    },
+    "single_branch": {
+      "budget_wasted_branches": 6,
+      "candidate_branches_launched": 12,
+      "guessed_turns": 12,
+      "hit_rate": 0.5,
+      "hits": 6,
+      "losing_sibling_branches": 0,
+      "max_branches": 1,
+      "misses": 6,
+      "turns": 12,
+      "wasted_branches": 6
+    },
+    "workload": "alternating PASS / FAIL_A with fixed 0.55 / 0.45 posterior"
+  },
   "limitations": [
     "Measures controlled protocol hit rates, wasted speculative branches, and exact upstream prefix identity on t+2 follow-ups after accepted splices.",
-    "The stable and volatile observations are deterministic synthetic fixtures over real local HTTP/SSE proxy traffic.",
+    "Stable, volatile, and bimodal outcomes are deterministic synthetic fixtures over real local HTTP/SSE proxy traffic.",
     "Does not measure live-LLM latency, provider-side cancellation, KV-cache reuse, or speedups."
   ],
   "report_date": "2026-12-13",
@@ -77,6 +107,7 @@
     }
   ],
   "workload": {
+    "bimodal_turns": 12,
     "stable_prior_observations": 100,
     "stable_tool": "pytest-like success summary with changing duration, canonical outcome fixed",
     "stable_turns": 8,

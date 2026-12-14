@@ -107,14 +107,34 @@ No rewrite & 8/8 & 0/0 & 0 & 0/8 (0\%) \\
 
 These are controlled protocol counts, not live-model measurements. The deterministic prior contains 100 repeats of the stable canonical result and 12 distinct volatile outcomes; the same episode miss budget applies in each condition. The gate admits stable predictions and abstains on the volatile posterior in this fixture; bypassing the gate spends three volatile branches before the configured consecutive-miss lockout. Disabling ASV turns the duration variation into a raw-string mismatch, while disabling history rewriting preserves hit verification but breaks exact t+2 upstream prefix identity. This experiment measures neither live-LLM latency nor speedup, provider-side cancellation, or task quality.
 
+The same runner now includes a synthetic alternating PASS/FAIL\_A trace with a fixed $0.55/0.45$ outcome posterior to compare single-branch and two-branch proxy configurations:
+
+\begin{center}
+\begin{tabular}{lrrrrr}
+\toprule
+$K_{\max}$ & Branches launched & Hits / guesses & Hit rate & Misses & Wasted branches \\
+\midrule
+1 & 12 & 6/12 & 50\% & 6 & 6 \\
+2 & 24 & 12/12 & 100\% & 0 & 12 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The two-branch case recovers 50 percentage points on this trace by launching 12 additional candidate branches; each accepted turn cancels and charges its losing sibling, for exactly 12 wasted sibling branches. These are deterministic protocol counts from the local proxy—not model-quality, live-latency, or speedup measurements.
+
 The opt-in `benchmarks/benchmark_proxy_live.py` runner requires an explicit endpoint and supports OpenAI and Anthropic protocols, passthrough/speculative/both modes, and bounded step counts. It reports round-trip latency, client-observed next-turn SSE TTFT, proxy hit/miss/abort counters, calibration diagnostics, and wasted-branch budget usage. Its allowlisted local tool executor accepts only `git status`, `find`, and `pytest -q`. This live runner has not been used for the reported evaluation; no live-model speedup or splice-latency claim is made. A proper evaluation should report raw traces, model and serving versions, hit/miss costs, tail latency, task quality, and inference spend on a representative agent benchmark.
 
 \section{Limitations and Research Plan}
 
 The current prototype uses Python orchestration, not a Rust scheduler or custom CUDA integration. It does not implement hardware KV-cache snapshot/rollback, distributed cache pinning, or semantic-state sufficiency proofs. The replay-cache experiment is deliberately small and tool-only. Future work should test canonical-state design against task quality, evaluate adaptive routing under load, measure provider prefix-cache behavior with controlled counters, and run representative live-agent tasks before making general performance claims.
 
-\section{Related Work and Citation Status}
+\section{Related Work}
 
-A submission-ready related-work section requires a verified literature review and citations. This working draft intentionally does not assert priority, venue acceptance, or a specific relationship to named systems without that review.
+STE is an agent-runtime analogue of speculative execution, not a token-decoding algorithm. Tomasulo's dynamic scheduling work motivates the general execute-and-validate analogy \cite{Tomasulo1967}. Speculative decoding overlaps draft and target token generation while preserving a target distribution through verification \cite{Leviathan2023,Chen2023}; Medusa and EAGLE explore multiple drafting heads and tree-structured token candidates \cite{Medusa2024,EAGLE2024}. PEARL studies parallel speculative decoding and the barriers created by serial draft/verification stages \cite{PEARL2025}. These methods speculate over tokens within model inference, whereas STE predicts observations at an external tool boundary and must account for tool latency, side effects, and task-level state.
+
+Serving systems such as vLLM's PagedAttention and SGLang's RadixAttention manage paged or prefix-reusable KV state \cite{PagedAttention2023,SGLang2024}. STE does not implement those mechanisms or guarantee prefix-cache reuse. The current proxy experiment is a deterministic protocol ablation; the citations establish technical context, not a claim of priority or performance superiority.
+
+\bibliographystyle{plain}
+\bibliography{references}
 
 \end{document}

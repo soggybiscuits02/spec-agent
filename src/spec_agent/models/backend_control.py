@@ -8,12 +8,28 @@ semantics against the specific server version in use.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class BackendControlPlaneError(RuntimeError):
@@ -29,7 +45,11 @@ class HttpBackendLifecycleHook:
       * abort endpoint accepts ``{"request_id":"..."}``;
       * restore endpoint accepts ``{"snapshot_id":"..."}``.
 
-    Endpoint paths and headers are configurable. A successful HTTP response
+    Endpoint paths and headers are configurable. By default ``base_url`` must
+    resolve syntactically to a loopback host. Remote hosts require an exact
+    hostname entry in ``allowed_hosts``; redirects are disabled so the request
+    cannot escape that allowlist. Prefer the exact hostname of the configured
+    model endpoint rather than broad DNS suffixes. A successful HTTP response
     only proves the endpoint acknowledged the request; it does not prove that
     generation stopped, GPU resources were released, or KV state was restored.
     """
@@ -42,12 +62,38 @@ class HttpBackendLifecycleHook:
         abort_path: str = "/control/abort",
         restore_path: str = "/control/restore",
         headers: Mapping[str, str] | None = None,
+        allowed_hosts: Sequence[str] = (),
         timeout_seconds: float = 5.0,
         max_response_bytes: int = 1_048_576,
     ) -> None:
         parsed = urlsplit(base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("base_url must be an absolute HTTP(S) URL")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("base_url must be an absolute HTTP(S) URL without userinfo/query/fragment")
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError as exc:
+            raise ValueError("base_url has an invalid port") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("base_url port must be between 1 and 65535")
+        if isinstance(allowed_hosts, str):
+            raise TypeError("allowed_hosts must be a sequence of hostnames, not a string")
+        normalized_allowlist = set()
+        for host in allowed_hosts:
+            if not isinstance(host, str) or not host.strip() or any(char in host for char in "/@?#"):
+                raise ValueError("allowed_hosts entries must be bare hostnames")
+            normalized_allowlist.add(host.rstrip(".").lower())
+        hostname = parsed.hostname.rstrip(".").lower()
+        if not _is_loopback_host(hostname) and hostname not in normalized_allowlist:
+            raise ValueError(
+                f"non-loopback lifecycle host {hostname!r} is not in allowed_hosts"
+            )
         if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         if max_response_bytes < 1:
@@ -93,7 +139,8 @@ class HttpBackendLifecycleHook:
             method="POST",
         )
         try:
-            with urlopen(request, timeout=self.timeout_seconds) as response:
+            opener = build_opener(_NoRedirectHandler())
+            with opener.open(request, timeout=self.timeout_seconds) as response:
                 response_body = response.read(self.max_response_bytes + 1)
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             raise BackendControlPlaneError(f"control-plane POST {path} failed: {exc}") from exc

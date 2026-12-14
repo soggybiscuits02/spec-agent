@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import statistics
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
 
@@ -17,6 +18,7 @@ class ToolProfile:
     latencies_ms: list[float] = field(default_factory=list)
     hits: int = 0
     total: int = 0
+    recent_outcomes: deque[bool] = field(default_factory=lambda: deque(maxlen=20))
     prediction_ms: list[float] = field(default_factory=list)
     continuation_ms: list[float] = field(default_factory=list)
     rollback_ms: list[float] = field(default_factory=list)
@@ -24,8 +26,12 @@ class ToolProfile:
 
     @property
     def hit_rate(self) -> float:
-        # Conservative neutral prior until the first speculative observation.
-        return self.hits / self.total if self.total else 0.5
+        # Use recent outcomes for routing so early cold misses do not poison
+        # the estimate forever. Lifetime counters remain available for metrics.
+        return (
+            sum(self.recent_outcomes) / len(self.recent_outcomes)
+            if self.recent_outcomes else 0.5
+        )
 
     @staticmethod
     def _record_recent(values: list[float], sample: float) -> None:
@@ -378,9 +384,10 @@ class AdaptiveSpeculationGate:
             if value is not None:
                 self._validate_measurement(value)
         profile = self.profile(tool_name)
-        profile.latencies_ms.append(tool_latency_ms)
+        ToolProfile._record_recent(profile.latencies_ms, tool_latency_ms)
         profile.total += 1
         profile.hits += int(verified)
+        profile.recent_outcomes.append(bool(verified))
         for samples, value in (
             (profile.prediction_ms, prediction_latency_ms),
             (profile.continuation_ms, continuation_latency_ms),

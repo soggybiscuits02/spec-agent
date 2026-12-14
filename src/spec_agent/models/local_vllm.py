@@ -10,7 +10,7 @@ import asyncio
 import inspect
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Awaitable, Mapping
 
 from spec_agent.core.engine import History, ToolCall
@@ -70,6 +70,7 @@ class OpenAICompatibleTarget:
         max_completion_tokens: int | None = None,
         backend_lifecycle_hook: BackendLifecycleHook | None = None,
         request_id_extractor: Callable[[Any], str | None] | None = None,
+        tools: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -88,6 +89,16 @@ class OpenAICompatibleTarget:
         self.max_completion_tokens = max_completion_tokens
         self.backend_lifecycle_hook = backend_lifecycle_hook
         self.request_id_extractor = request_id_extractor or (lambda chunk: _field(chunk, "id"))
+        self.tool_schemas = [dict(schema) for schema in tools] if tools is not None else None
+        self._native_tool_names = frozenset(
+            _field(_field(schema, "function"), "name") for schema in self.tool_schemas or ()
+            if isinstance(_field(_field(schema, "function"), "name"), str)
+        )
+        if self.tool_schemas is not None and (
+            not self.tool_schemas
+            or len(self._native_tool_names) != len(self.tool_schemas)
+        ):
+            raise ValueError("tools must contain uniquely named OpenAI function schemas")
         self.usage_records: list[dict[str, Any]] = []
 
     async def __call__(self, history: History) -> Mapping[str, Any]:
@@ -112,8 +123,8 @@ class OpenAICompatibleTarget:
         phase = "continuation" if history and history[-1].get("role") == "tool" else "tool_call"
         request: dict[str, Any] = {
             "model": self.model,
-            "messages": self._messages(history),
-            "tools": [{
+            "messages": self._messages(history, native_tools=self.tool_schemas is not None),
+            "tools": self.tool_schemas if self.tool_schemas is not None else [{
                 "type": "function",
                 "function": {
                     "name": "agent_tool",
@@ -128,7 +139,11 @@ class OpenAICompatibleTarget:
                     },
                 },
             }],
-            "tool_choice": "none" if phase == "continuation" else "required",
+            "tool_choice": (
+                "none" if phase == "continuation"
+                else "required" if self.tool_schemas is None
+                else "auto"
+            ),
             "temperature": self.temperature,
         }
         if self.max_completion_tokens is not None:
@@ -140,6 +155,7 @@ class OpenAICompatibleTarget:
                 request_started,
                 early_callback=early_callback if phase == "tool_call" else None,
                 safe_tool_names=safe_tool_names,
+                native_tool_names=self._native_tool_names,
             )
 
         response = await self.client.chat.completions.create(**request)
@@ -150,7 +166,7 @@ class OpenAICompatibleTarget:
             "streaming": False,
         })
         self.usage_records.append(usage)
-        return self._parse_message(response.choices[0].message)
+        return self._parse_message(response.choices[0].message, native_tool_names=self._native_tool_names)
 
     async def _stream_completion(
         self,
@@ -160,6 +176,7 @@ class OpenAICompatibleTarget:
         *,
         early_callback: Callable[[ToolCall], Awaitable[None]] | None = None,
         safe_tool_names: frozenset[str] = frozenset(),
+        native_tool_names: frozenset[str] = frozenset(),
     ) -> Mapping[str, Any]:
         stream_request = {**request, "stream": True}
         if self.include_stream_usage:
@@ -233,11 +250,17 @@ class OpenAICompatibleTarget:
                             early_callback is not None
                             and index not in early_dispatched
                             and detector.complete
-                            and state["name"] == "agent_tool"
+                            and (
+                                state["name"] == "agent_tool"
+                                if not native_tool_names
+                                else state["name"] in native_tool_names
+                            )
                         ):
                             early_dispatched.add(index)
                             try:
-                                early_call = self._tool_call_payload(state["arguments"])
+                                early_call = self._parse_function_call(
+                                    state["name"], state["arguments"], native_tool_names
+                                )
                                 if early_call.name in safe_tool_names:
                                     await early_callback(early_call)
                                     record["early_dispatch_started"] = True
@@ -288,10 +311,10 @@ class OpenAICompatibleTarget:
             ):
                 raise ValueError("early-dispatched stream did not finish with tool_calls")
             function_call = next(iter(tool_fragments.values()))
-            if function_call["name"] and function_call["name"] != "agent_tool":
-                raise ValueError("stream returned an unregistered function name")
             try:
-                parsed_call = self._tool_call_payload(function_call["arguments"])
+                parsed_call = self._parse_function_call(
+                    function_call["name"], function_call["arguments"], native_tool_names
+                )
                 return {"tool": parsed_call.name, "args": parsed_call.arguments}
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 raise ValueError("model returned an invalid streamed agent_tool payload") from exc
@@ -312,18 +335,36 @@ class OpenAICompatibleTarget:
         return ToolCall(name, call_arguments)
 
     @staticmethod
-    def _parse_message(message: Any) -> Mapping[str, Any]:
-        calls = getattr(message, "tool_calls", None)
-        if calls:
-            try:
-                payload = json.loads(calls[0].function.arguments)
-                return {"tool": payload["name"], "args": payload.get("arguments", {})}
-            except (json.JSONDecodeError, KeyError, TypeError) as exc:
-                raise ValueError("model returned an invalid agent_tool payload") from exc
-        return {"content": message.content or ""}
+    def _parse_function_call(name: str, arguments: str, native_tool_names: frozenset[str]) -> ToolCall:
+        if native_tool_names:
+            if name not in native_tool_names:
+                raise ValueError("model returned an unregistered function name")
+            parsed = json.loads(arguments)
+            if not isinstance(parsed, dict):
+                raise ValueError("native function arguments must be a JSON object")
+            return ToolCall(name, parsed)
+        # Older OpenAI-compatible test doubles omitted function.name for the
+        # synthetic wrapper; real wire responses include it.
+        if name not in (None, "agent_tool"):
+            raise ValueError("model returned an unregistered function name")
+        return OpenAICompatibleTarget._tool_call_payload(arguments)
 
     @staticmethod
-    def _messages(history: History) -> list[dict[str, Any]]:
+    def _parse_message(message: Any, *, native_tool_names: frozenset[str] = frozenset()) -> Mapping[str, Any]:
+        calls = _field(message, "tool_calls")
+        if calls:
+            try:
+                function = _field(calls[0], "function")
+                parsed_call = OpenAICompatibleTarget._parse_function_call(
+                    _field(function, "name"), _field(function, "arguments"), native_tool_names
+                )
+                return {"tool": parsed_call.name, "args": parsed_call.arguments}
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                raise ValueError("model returned an invalid tool call") from exc
+        return {"content": _field(message, "content") or ""}
+
+    @staticmethod
+    def _messages(history: History, *, native_tools: bool = False) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
         pending_call_id: str | None = None
         call_number = 0
@@ -340,8 +381,12 @@ class OpenAICompatibleTarget:
                         "id": pending_call_id,
                         "type": "function",
                         "function": {
-                            "name": "agent_tool",
-                            "arguments": json.dumps({"name": call["name"], "arguments": call["arguments"]}),
+                            "name": call["name"] if native_tools else "agent_tool",
+                            "arguments": json.dumps(
+                                call["arguments"]
+                                if native_tools
+                                else {"name": call["name"], "arguments": call["arguments"]}
+                            ),
                         },
                     }],
                 })
@@ -378,18 +423,33 @@ class OpenAICompatibleWorldModel:
     private application context and is sent to the configured model endpoint.
     """
 
-    def __init__(self, client: Any, model: str, *, temperature: float = 0.0) -> None:
+    def __init__(
+        self,
+        client: Any,
+        model: str,
+        *,
+        temperature: float = 0.0,
+        context_fingerprint: Callable[[ToolCall], str | None] | None = None,
+    ) -> None:
         self.client = client
         self.model = model
         self.temperature = temperature
+        self.context_fingerprint = context_fingerprint
         self.usage_records: list[dict[str, Any]] = []
 
-    async def __call__(self, tool_call: ToolCall, history: History) -> str:
-        request = {
+    def _request_context(self, tool_call: ToolCall) -> dict[str, Any]:
+        request: dict[str, Any] = {
             "tool": tool_call.name,
             "arguments": tool_call.arguments,
-            "history": history,
         }
+        if self.context_fingerprint is not None:
+            digest = self.context_fingerprint(tool_call)
+            if digest is not None:
+                request["workspace_digest"] = digest
+        return request
+
+    async def __call__(self, tool_call: ToolCall, history: History) -> str:
+        request = self._request_context(tool_call)
         request_started = time.perf_counter()
         response = await self.client.chat.completions.create(
             model=self.model,
@@ -428,12 +488,8 @@ class OpenAICompatibleWorldModel:
         """
         if top_k < 1:
             raise ValueError("top_k must be at least 1")
-        request = {
-            "tool": tool_call.name,
-            "arguments": tool_call.arguments,
-            "history": history,
-            "maximum_outcomes": top_k,
-        }
+        request = self._request_context(tool_call)
+        request["maximum_outcomes"] = top_k
         request_started = time.perf_counter()
         response = await self.client.chat.completions.create(
             model=self.model,

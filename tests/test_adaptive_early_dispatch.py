@@ -77,6 +77,35 @@ def test_adaptive_uses_matching_early_safe_tool_dispatch():
     asyncio.run(run())
 
 
+def test_adaptive_sequential_gate_reuses_completed_early_tool_result():
+    async def run():
+        finished = asyncio.Event()
+
+        class FinishedExecutor(EarlySafeExecutor):
+            async def __call__(self, call):
+                result = await super().__call__(call)
+                finished.set()
+                return result
+
+        target = StreamingTarget(ToolCall("inspect", {}), finished)
+        executor = FinishedExecutor()
+        engine = SpeculativeAgentEngine(
+            target,
+            lambda *_: asyncio.sleep(0, result="unused"),
+            adaptive_gate=gate(speculate=False),
+        )
+        history, _elapsed, verified, decision = await engine.execute_step_adaptive([], executor)
+        assert not decision.should_speculate
+        assert verified is None
+        assert executor.calls == ["inspect"]
+        assert history[-3] == {"role": "assistant", "tool_call": {"name": "inspect", "arguments": {}}}
+        assert history[-2] == {"role": "tool", "name": "inspect", "content": "actual"}
+        assert history[-1]["content"] == "continued"
+        assert engine.last_step_metrics["early_dispatch_started"] is True
+
+    asyncio.run(run())
+
+
 def test_mismatched_early_tool_runs_only_in_disposable_workspace(tmp_path):
     async def run():
         preflight_finished = asyncio.Event()

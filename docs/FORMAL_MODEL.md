@@ -67,7 +67,7 @@ Let `T_prefix` be time to the closing brace of the complete arguments object, `T
 T_{early,hit}=T_{prefix}+\max(T_{tail},T_e,T_s+T_{r,hat})+T_v.
 \]
 
-This is an overlap model, not a performance claim. It assumes independent concurrent requests, a valid final stream, and no queueing/serialization penalties. A valid miss additionally waits for local cancellation and corrected continuation; an invalid stream has no usable tool call and is aborted rather than treated as a successful agent step. The implementation currently enables this path in `execute_step_speculative` when the target exposes `call_with_early_dispatch` and the executor advertises `early_dispatch_safe_tools`; adaptive/sequential entry points remain non-early. Never classify a mutating operation as early-safe merely to reduce latency.
+This is an overlap model, not a performance claim. It assumes independent concurrent requests, a valid final stream, and no queueing/serialization penalties. A valid miss additionally waits for local cancellation and corrected continuation; an invalid stream has no usable tool call and is aborted rather than treated as a successful agent step. The implementation enables this path in `execute_step_speculative` and `execute_step_adaptive` when the target exposes `call_with_early_dispatch` and the executor advertises `early_dispatch_safe_tools`. Adaptive routing reuses a completed, validated early result when the gate chooses sequential execution, avoiding a duplicate tool invocation; invalid/mismatched final calls still cancel local work. Never classify a mutating operation as early-safe merely to reduce latency.
 
 ## 4. Expected-cost break-even gate
 
