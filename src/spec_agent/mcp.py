@@ -88,6 +88,7 @@ async def run_mcp_wrap(
         lambda call: call.context_key,
         canonicalize=canonicalize_pytest_output,
         persistence_path=resolved_state,
+        workspace_fingerprint=lambda: workspace_fingerprint(None),
     )
     pending_calls: OrderedDict[str, tuple[str, dict[str, Any], float] | None] = OrderedDict()
     metrics = {"tools_observed": 0, "observation_errors": 0, "tool_latency_ms_total": 0.0}

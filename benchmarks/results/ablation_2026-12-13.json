@@ -1,0 +1,87 @@
+{
+  "benchmark": "deterministic localhost HTTP/SSE protocol ablation",
+  "limitations": [
+    "Measures controlled protocol hit rates, wasted speculative branches, and exact upstream prefix identity on t+2 follow-ups after accepted splices.",
+    "The stable and volatile observations are deterministic synthetic fixtures over real local HTTP/SSE proxy traffic.",
+    "Does not measure live-LLM latency, provider-side cancellation, KV-cache reuse, or speedups."
+  ],
+  "report_date": "2026-12-13",
+  "results": [
+    {
+      "configuration": "full",
+      "protocol_hit_rate": 1.0,
+      "protocol_hits": 8,
+      "session_history_rewrites": 152,
+      "speculated_turns": 8,
+      "stable_hits": 8,
+      "stable_speculated_turns": 8,
+      "stable_wasted_branches": 0,
+      "turns": 14,
+      "upstream_prefix_checks": 8,
+      "upstream_prefix_match_rate": 1.0,
+      "volatile_hits": 0,
+      "volatile_speculated_turns": 0,
+      "volatile_wasted_branches": 0,
+      "wasted_branches": 0
+    },
+    {
+      "configuration": "no_asv",
+      "protocol_hit_rate": 0.0,
+      "protocol_hits": 0,
+      "session_history_rewrites": 0,
+      "speculated_turns": 3,
+      "stable_hits": 0,
+      "stable_speculated_turns": 3,
+      "stable_wasted_branches": 3,
+      "turns": 14,
+      "upstream_prefix_checks": 0,
+      "upstream_prefix_match_rate": null,
+      "volatile_hits": 0,
+      "volatile_speculated_turns": 0,
+      "volatile_wasted_branches": 0,
+      "wasted_branches": 3
+    },
+    {
+      "configuration": "no_gate",
+      "protocol_hit_rate": 0.7273,
+      "protocol_hits": 8,
+      "session_history_rewrites": 152,
+      "speculated_turns": 11,
+      "stable_hits": 8,
+      "stable_speculated_turns": 8,
+      "stable_wasted_branches": 0,
+      "turns": 14,
+      "upstream_prefix_checks": 8,
+      "upstream_prefix_match_rate": 1.0,
+      "volatile_hits": 0,
+      "volatile_speculated_turns": 3,
+      "volatile_wasted_branches": 3,
+      "wasted_branches": 3
+    },
+    {
+      "configuration": "no_rewrite",
+      "protocol_hit_rate": 1.0,
+      "protocol_hits": 8,
+      "session_history_rewrites": 0,
+      "speculated_turns": 8,
+      "stable_hits": 8,
+      "stable_speculated_turns": 8,
+      "stable_wasted_branches": 0,
+      "turns": 14,
+      "upstream_prefix_checks": 8,
+      "upstream_prefix_match_rate": 0.0,
+      "volatile_hits": 0,
+      "volatile_speculated_turns": 0,
+      "volatile_wasted_branches": 0,
+      "wasted_branches": 0
+    }
+  ],
+  "workload": {
+    "stable_prior_observations": 100,
+    "stable_tool": "pytest-like success summary with changing duration, canonical outcome fixed",
+    "stable_turns": 8,
+    "volatile_prior_outcomes": 12,
+    "volatile_tool": "git-diff-like output changes every turn",
+    "volatile_turns": 6
+  }
+}

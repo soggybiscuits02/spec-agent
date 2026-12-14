@@ -21,7 +21,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from spec_agent.core.bayesian import BayesianOutcomeModel, GitWorkspaceFingerprint
@@ -139,6 +139,8 @@ class TurnAheadProxyCoordinator:
         parallel_safe_tools: frozenset[str] = frozenset(),
         max_parallel_tools: int = 4,
         parallel_failure_delta: float = 0.05,
+        output_canonicalizer: Callable[[str], str] = canonicalize_pytest_output,
+        enable_session_rewrites: bool = True,
     ) -> None:
         if type(max_speculative_branches) is not int or not 1 <= max_speculative_branches <= 16:
             raise ValueError("max_speculative_branches must be an integer between 1 and 16")
@@ -163,6 +165,10 @@ class TurnAheadProxyCoordinator:
         self.parallel_safe_tools = parallel_safe_tools
         self.max_parallel_tools = max_parallel_tools
         self.parallel_failure_delta = parallel_failure_delta
+        if not callable(output_canonicalizer):
+            raise ValueError("output_canonicalizer must be callable")
+        self.output_canonicalizer = output_canonicalizer
+        self.enable_session_rewrites = bool(enable_session_rewrites)
         self._session_rewrites: OrderedDict[
             tuple[str, str, tuple[str, ...], str], tuple[str, ...]
         ] = OrderedDict()
@@ -182,6 +188,7 @@ class TurnAheadProxyCoordinator:
             "speculative_hits": 0,
             "speculative_misses": 0,
             "aborted_branches": 0,
+            "session_rewrite_hits": 0,
             "prefetch_ready_lead_ms": 0.0,
             "prefetch_ready_lead_samples": 0,
         }
@@ -227,6 +234,8 @@ class TurnAheadProxyCoordinator:
     def remember_session_rewrite(
         self, pending: _PendingToolTurn, contents: str | tuple[str, ...]
     ) -> None:
+        if not self.enable_session_rewrites:
+            return
         tool_call_ids = getattr(pending, "tool_call_ids", ()) or (pending.tool_call_id,)
         canonical_contents = (contents,) if isinstance(contents, str) else tuple(contents)
         if len(tool_call_ids) != len(canonical_contents):
@@ -248,7 +257,11 @@ class TurnAheadProxyCoordinator:
         headers: list[tuple[str, str]],
         adapter: WireFormatAdapter,
     ) -> int:
-        if request_body is None or not adapter.eligible_request(request_body):
+        if (
+            not self.enable_session_rewrites
+            or request_body is None
+            or not adapter.eligible_request(request_body)
+        ):
             return 0
         auth = self._auth_fingerprint(headers)
         rewritten = 0
@@ -258,6 +271,7 @@ class TurnAheadProxyCoordinator:
             if adapter.rewrite_history_results(request_body, key[2], key[3], contents):
                 self._session_rewrites.move_to_end(key)
                 rewritten += 1
+                self.stats["session_rewrite_hits"] += 1
         return rewritten
 
     def _context_key(self, headers: list[tuple[str, str]]) -> str | None:
@@ -614,7 +628,7 @@ class TurnAheadProxyCoordinator:
         lower_bounds = pending.call_lower_bounds or tuple(None for _ in calls)
         observations = pending.adapter.tool_result_observations(request_body)
         observed_by_id = {
-            call_id: canonicalize_pytest_output(observations[call_id])
+            call_id: self.output_canonicalizer(observations[call_id])
             for call_id in tool_call_ids if call_id in observations
         }
         self.stats["turns_observed"] += len(observed_by_id)
@@ -642,7 +656,7 @@ class TurnAheadProxyCoordinator:
         outputs = pending.adapter.tool_result_outputs(request_body, tool_call_ids)
         if outputs is None or len(observed_by_id) != len(tool_call_ids):
             return None, False, None
-        outputs = tuple(canonicalize_pytest_output(output) for output in outputs)
+        outputs = tuple(self.output_canonicalizer(output) for output in outputs)
         gap_ms = max(0.0, (now - pending.created_at) * 1000)
         pending.observed_gap_ms = gap_ms
         if pending.branch_count == 0:
@@ -689,7 +703,7 @@ class TurnAheadProxyCoordinator:
                 == pending.prefix_fingerprint
             )
             normalized_request = pending.adapter.normalized_tool_result_batch(
-                request_body, tool_call_ids, canonicalize_pytest_output
+                request_body, tool_call_ids, self.output_canonicalizer
             )
             reusable = (
                 normalized_request is not None
@@ -790,6 +804,7 @@ class TurnAheadProxyCoordinator:
     def summary(self) -> dict[str, float | int]:
         summary = dict(self.stats)
         summary["session_rewrites"] = len(self._session_rewrites)
+        summary["session_history_rewrite_hits"] = self.stats["session_rewrite_hits"]
         return summary
 
 
@@ -834,6 +849,8 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
         parallel_safe_tools: set[str] | frozenset[str] | None = None,
         max_parallel_tools: int = 4,
         parallel_failure_delta: float = 0.05,
+        output_canonicalizer: Callable[[str], str] = canonicalize_pytest_output,
+        enable_session_rewrites: bool = True,
         workspace_root: str | None = None,
         bayesian_state_file: str | None = None,
         enabled_protocols: set[str] | frozenset[str] | None = None,
@@ -935,6 +952,7 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
         self.workspace_fingerprint = (
             GitWorkspaceFingerprint(resolved_workspace) if resolved_workspace is not None else None
         )
+        self.output_canonicalizer = output_canonicalizer
         self.backend_lifecycle_hook = backend_lifecycle_hook
         self._active_prefetches = 0
         self._prefetch_tasks: set[asyncio.Task[None]] = set()
@@ -957,6 +975,8 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
             parallel_safe_tools=self.parallel_safe_tools,
             max_parallel_tools=self.max_parallel_tools,
             parallel_failure_delta=self.parallel_failure_delta,
+            output_canonicalizer=output_canonicalizer,
+            enable_session_rewrites=enable_session_rewrites,
         )
 
     @property
@@ -1026,8 +1046,13 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
     def _make_bayesian_model(self) -> BayesianOutcomeModel:
         return BayesianOutcomeModel(
             lambda call: call.context_key,
-            canonicalize=canonicalize_pytest_output,
+            canonicalize=self.output_canonicalizer,
             persistence_path=self.bayesian_state_file,
+            workspace_fingerprint=(
+                (lambda: self.workspace_fingerprint(None))
+                if self.workspace_fingerprint is not None
+                else None
+            ),
         )
 
     async def _handle_client(

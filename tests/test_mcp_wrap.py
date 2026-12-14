@@ -57,7 +57,11 @@ for line in sys.stdin.buffer:
 
     fingerprint = GitWorkspaceFingerprint(workspace)(None)
     assert fingerprint is not None
-    model = BayesianOutcomeModel(lambda call: call.context_key, persistence_path=state_file)
+    model = BayesianOutcomeModel(
+        lambda call: call.context_key,
+        persistence_path=state_file,
+        workspace_fingerprint=fingerprint,
+    )
     call = ContextualToolCall("read_file", {"path": "README.txt"}, f"workspace:{fingerprint}")
     assert model.posterior_outcomes(call, 1)[0].output == "readme content"
 

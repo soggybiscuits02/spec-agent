@@ -15,6 +15,14 @@ The harness executes real `git`, `find`, and pytest subprocess commands against 
 
 The checked-in report in `benchmarks/results/` is a snapshot from one execution environment. It is useful as an executable example, not a stable performance claim. Re-run it on the target machine and preserve raw JSON for comparisons.
 
+### Deterministic localhost proxy ablation (no live model)
+
+```bash
+python benchmarks/benchmark_ablation.py --turns 12
+```
+
+This runner drives real loopback HTTP/SSE traffic through the proxy under `full`, `no_asv`, `no_gate`, and `no_rewrite` configurations. The deterministic trace combines a warm pytest-like output whose duration varies but whose canonical summary is stable, and a warm git-diff-like output with many distinct outcomes. It writes a Markdown report and paired JSON under `benchmarks/results/`. It measures hit rates by tool class, wasted speculative branches, and exact upstream input-prefix identity on the t+2 follow-up after accepted splices. It does **not** measure live-LLM latency, provider-side cancellation, KV-cache reuse, or speedups. The adaptive condition uses a fixed cost profile so loopback timing does not alter routing; the same episode miss budget applies to each condition. The `no_gate` condition bypasses the adaptive decision while retaining that miss budget, so volatile predictions can waste branches until lockout.
+
 ### Full live-model agent benchmark
 
 The live benchmark requires an OpenAI-compatible endpoint (for example a local vLLM server), the test extra, and real target/world models:

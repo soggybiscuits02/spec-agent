@@ -8,7 +8,8 @@ import pytest
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.core.prediction import OutcomePrediction
 from spec_agent.proxy import OpenAIChatCompletionsProxy
-from spec_agent.proxy_turn import ContextualToolCall, ResponsesAPIResponseObserver
+from spec_agent.proxy_turn import ContextualToolCall, ResponsesAPIResponseObserver, canonical_digest
+from spec_agent.proxy_formats import OPENAI_RESPONSES_FORMAT
 
 CALL_ID = "call_responses_1"
 CALL_ITEM = {"id": "fc_responses_1", "type": "function_call", "call_id": CALL_ID,
@@ -212,3 +213,27 @@ async def test_responses_server_managed_state_bypasses_observation_and_prefetch(
         await proxy.close()
         server.close()
         await server.wait_closed()
+
+
+def test_responses_history_rewrite_requires_exact_preceding_input_prefix():
+    prefix = [{"role": "user", "content": "look up x"}, CALL_ITEM]
+    prefix_digest = canonical_digest(prefix)
+    request = {"input": prefix + [
+        {"type": "function_call_output", "call_id": CALL_ID, "output": "volatile"},
+        {"role": "user", "content": "next turn"},
+        CALL_ITEM,
+        {"type": "function_call_output", "call_id": CALL_ID, "output": "volatile"},
+    ]}
+    assert OPENAI_RESPONSES_FORMAT.rewrite_history_results(
+        request, (CALL_ID,), prefix_digest, ("stable",)
+    )
+    assert request["input"][2]["output"] == "stable"
+    assert request["input"][-1]["output"] == "volatile"
+
+    wrong_prefix = {"input": [{"role": "user", "content": "different"}, CALL_ITEM,
+                               {"type": "function_call_output", "call_id": CALL_ID, "output": "volatile"}]}
+    before = json.dumps(wrong_prefix, sort_keys=True)
+    assert not OPENAI_RESPONSES_FORMAT.rewrite_history_results(
+        wrong_prefix, (CALL_ID,), prefix_digest, ("stable",)
+    )
+    assert json.dumps(wrong_prefix, sort_keys=True) == before

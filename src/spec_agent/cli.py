@@ -25,7 +25,7 @@ def _parser() -> argparse.ArgumentParser:
         "mcp-wrap", help="transparently relay an MCP stdio server and learn completed tool calls"
     )
     mcp.add_argument("--workspace", default=".", help="workspace root used for context fingerprinting")
-    mcp.add_argument("--state-file", default=None, help="private Bayesian state file (workspace-isolated default if omitted)")
+    mcp.add_argument("--state-file", default=None, help="private Bayesian state file (defaults to SPEC_AGENT_STATE_PATH, then workspace-isolated path)")
     mcp.add_argument("--max-message-bytes", type=int, default=16 * 1024 * 1024)
     mcp.add_argument("--max-pending-calls", type=int, default=2048)
     mcp.add_argument("--summary", action="store_true", help="emit aggregate MCP telemetry to stderr")
@@ -42,7 +42,7 @@ def _parser() -> argparse.ArgumentParser:
     wrap.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
     wrap.add_argument("--max-parallel-tools", type=int, default=4)
     wrap.add_argument("--workspace", default=None, help="optional workspace root for shared persistent prediction state")
-    wrap.add_argument("--bayesian-state-file", default=None, help="persistent predictor state path; requires --workspace")
+    wrap.add_argument("--state-path", "--bayesian-state-file", dest="bayesian_state_file", default=None, help="persistent predictor state path shared with mcp-wrap; requires --workspace")
     wrap.add_argument("--protocol", choices=("openai", "anthropic", "auto"), default="openai")
     wrap.add_argument("--base-url-env", default=None, help="override the protocol's default Base URL environment variable")
     wrap.add_argument("--summary", action="store_true", help="print aggregate proxy telemetry to stderr on exit")
@@ -113,7 +113,7 @@ async def _mcp_wrap(args: argparse.Namespace) -> int:
     return await run_mcp_wrap(
         command,
         workspace_root=args.workspace,
-        state_file=args.state_file,
+        state_file=args.state_file or os.environ.get("SPEC_AGENT_STATE_PATH"),
         max_message_bytes=args.max_message_bytes,
         max_pending_calls=args.max_pending_calls,
         summary=args.summary,
@@ -136,6 +136,8 @@ async def _wrap(args: argparse.Namespace) -> int:
     url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
     base_url = f"http://{url_host}:{proxy.bound_port}/v1"
     env = os.environ.copy()
+    if proxy.bayesian_state_file is not None:
+        env["SPEC_AGENT_STATE_PATH"] = str(proxy.bayesian_state_file)
     if args.protocol == "openai":
         env[args.base_url_env or "OPENAI_BASE_URL"] = base_url
     elif args.protocol == "anthropic":
