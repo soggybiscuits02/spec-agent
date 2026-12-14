@@ -18,6 +18,7 @@ from spec_agent.core.verifier import VerificationGate
         ('{"a":1}', '{"a":2}', "json", False),
         ('{"a":true}', '{"a":1}', "json", False),
         ("abc", "abcdef", "prefix", True),
+        ("", "any output", "prefix", False),
         ("abc", "zabc", "prefix", False),
         ("bad", "bad", "unknown", False),
     ],
@@ -205,6 +206,104 @@ def test_openai_compatible_adapters_parse_calls_and_predictions():
         completions.messages.append(SimpleNamespace(tool_calls=None, content="abc"))
         world = OpenAICompatibleWorldModel(client, "small")
         assert await world(ToolCall("git_head", {}), []) == "abc"
+
+    asyncio.run(run())
+
+
+def test_openai_target_accepts_native_tool_schemas_and_world_model_omits_history():
+    from types import SimpleNamespace
+    from spec_agent.core.engine import ToolCall
+    from spec_agent.models.local_vllm import OpenAICompatibleTarget, OpenAICompatibleWorldModel
+
+    class FakeCompletions:
+        def __init__(self):
+            self.requests = []
+
+        async def create(self, **request):
+            self.requests.append(request)
+            message = (
+                SimpleNamespace(tool_calls=None, content="prediction")
+                if request.get("model") == "small"
+                else SimpleNamespace(tool_calls=[SimpleNamespace(function=SimpleNamespace(
+                    name="lookup", arguments='{"key":"x"}'
+                ))], content=None)
+            )
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    async def run():
+        completions = FakeCompletions()
+        client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        schemas = [{"type": "function", "function": {
+            "name": "lookup", "parameters": {"type": "object"},
+        }}]
+        target = OpenAICompatibleTarget(client, "target", tools=schemas)
+        result = await target([{"role": "user", "content": "lookup"}])
+        assert result == {"tool": "lookup", "args": {"key": "x"}}
+        assert completions.requests[-1]["tools"] == schemas
+        assert completions.requests[-1]["tool_choice"] == "auto"
+        messages = target._messages([
+            {"role": "assistant", "tool_call": {"name": "lookup", "arguments": {"key": "x"}}},
+            {"role": "tool", "name": "lookup", "content": "value"},
+        ], native_tools=True)
+        assert messages[0]["tool_calls"][0]["function"]["name"] == "lookup"
+        assert messages[0]["tool_calls"][0]["function"]["arguments"] == '{"key": "x"}'
+
+        world = OpenAICompatibleWorldModel(client, "small")
+        await world(ToolCall("lookup", {"key": "x"}), [{"role": "tool", "content": "SECRET"}])
+        request_text = completions.requests[-1]["messages"][-1]["content"]
+        assert "SECRET" not in request_text
+        assert "history" not in request_text
+        scoped_world = OpenAICompatibleWorldModel(
+            client, "small", context_fingerprint=lambda _call: "workspace-digest"
+        )
+        await scoped_world(ToolCall("lookup", {"key": "x"}), [])
+        assert "workspace-digest" in completions.requests[-1]["messages"][-1]["content"]
+
+    asyncio.run(run())
+
+
+def test_engine_times_out_unresponsive_target_call_with_controlled_error():
+    async def run():
+        async def never_target(_history):
+            await asyncio.Event().wait()
+
+        engine = SpeculativeAgentEngine(
+            never_target, lambda *_: asyncio.sleep(0, result="unused"), llm_timeout_s=0.01
+        )
+        with pytest.raises(TimeoutError, match="target LLM call timed out"):
+            await engine.execute_step_sequential([], lambda _call: asyncio.sleep(0, result="unused"))
+
+    asyncio.run(run())
+
+
+def test_predictor_timeout_falls_back_to_real_tool_and_corrective_target():
+    async def run():
+        tool_calls = []
+        predictor_cancelled = asyncio.Event()
+
+        async def target(history):
+            if not history:
+                return {"tool": "inspect", "args": {}}
+            return {"content": "corrected from actual"}
+
+        async def never_predictor(_call, _history):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                predictor_cancelled.set()
+
+        async def tool(call):
+            tool_calls.append(call.name)
+            return "actual"
+
+        engine = SpeculativeAgentEngine(
+            target, never_predictor, predictor_timeout_s=0.01
+        )
+        history, _elapsed, verified = await engine.execute_step_speculative([], tool)
+        assert verified is False
+        assert tool_calls == ["inspect"]
+        assert history[-1]["content"] == "corrected from actual"
+        assert predictor_cancelled.is_set()
 
     asyncio.run(run())
 

@@ -136,3 +136,24 @@ def test_isolated_runner_discards_unless_successful_tool_is_allowlisted(tmp_path
         assert (tmp_path / "tracked.txt").read_text() == "from sandbox\n"
 
     asyncio.run(run())
+
+
+def test_isolated_runner_read_only_tool_uses_zero_copy_integrity_checked_path(
+    tmp_path: Path, monkeypatch
+):
+    async def run() -> None:
+        make_repo(tmp_path)
+
+        def no_copy(_self):
+            raise AssertionError("read-only fast path must not create a workspace copy")
+
+        monkeypatch.setattr(WorkspaceSandbox, "__enter__", no_copy)
+        runner = IsolatedToolRunner(
+            {"inspect": lambda _args: [sys.executable, "-c", "print('read-only')"]},
+            cwd=tmp_path,
+            read_only_tools=("inspect",),
+        )
+        assert "exit_code: 0" in await runner(ToolCall("inspect", {}))
+        assert "inspect" in runner.early_dispatch_safe_tools
+
+    asyncio.run(run())

@@ -23,6 +23,21 @@ def configured_gate() -> AdaptiveSpeculationGate:
     )
 
 
+def test_gate_telemetry_is_bounded_and_recent_hit_rate_recovers():
+    gate = configured_gate()
+    for _ in range(10_000):
+        gate.record_telemetry("pytest_suite", tool_latency_ms=10, verified=False)
+    profile = gate.profile("pytest_suite")
+    assert len(profile.latencies_ms) == 20
+    assert len(profile.recent_outcomes) == 20
+    assert profile.hit_rate == 0.0
+    for _ in range(20):
+        gate.record_telemetry("pytest_suite", tool_latency_ms=10, verified=True)
+    assert profile.hit_rate == 1.0
+    assert profile.total == 10_020
+    assert profile.hits == 20
+
+
 def test_width_selector_enumerates_latency_compute_objective():
     outcomes = [OutcomePrediction("pass", 0.55), OutcomePrediction("fail", 0.40)]
     width_two = configured_gate().choose_branch_width(

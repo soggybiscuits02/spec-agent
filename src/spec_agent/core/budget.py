@@ -54,6 +54,7 @@ class EpisodeBudgetController:
         self.state = EpisodeBudgetState.ACTIVE
         self.lockout_reason: str | None = None
         self.reserved_branches = 0
+        self.in_flight_branches = 0
         self.wasted_branches = 0
         self.reserved_wasted_tokens = 0
         self.consecutive_misses = 0
@@ -97,7 +98,13 @@ class EpisodeBudgetController:
                 return 0
             allowed = requested
             if self.max_aborted_branches is not None:
-                allowed = min(allowed, self.max_aborted_branches - self.reserved_branches)
+                if self.wasted_branches >= self.max_aborted_branches:
+                    self._lockout("aborted branch budget exhausted")
+                    return 0
+                allowed = min(
+                    allowed,
+                    self.max_aborted_branches - self.wasted_branches - self.in_flight_branches,
+                )
             if self.max_wasted_continuation_tokens is not None:
                 if max_tokens_per_branch is None or max_tokens_per_branch < 1:
                     self._lockout("token budget requires a target-enforced per-branch token cap")
@@ -105,6 +112,14 @@ class EpisodeBudgetController:
                 token_remaining = self.max_wasted_continuation_tokens - self.reserved_wasted_tokens
                 allowed = min(allowed, token_remaining // max_tokens_per_branch)
             if allowed <= 0:
+                if (
+                    self.max_aborted_branches is not None
+                    and self.wasted_branches < self.max_aborted_branches
+                    and self.wasted_branches + self.in_flight_branches >= self.max_aborted_branches
+                ):
+                    # Capacity is temporarily occupied by active turns; a hit may
+                    # release it, so do not latch the episode yet.
+                    return 0
                 self._lockout("speculative branch/token budget exhausted")
                 return 0
             return allowed
@@ -131,12 +146,8 @@ class EpisodeBudgetController:
                     self._lockout("speculative token budget exhausted")
                     return False
             self.reserved_branches += branches
+            self.in_flight_branches += branches
             self.reserved_wasted_tokens += token_reservation
-            if (
-                self.max_aborted_branches is not None
-                and self.reserved_branches >= self.max_aborted_branches
-            ):
-                self._lockout("speculative branch budget reserved")
             if (
                 self.max_wasted_continuation_tokens is not None
                 and self.reserved_wasted_tokens >= self.max_wasted_continuation_tokens
@@ -172,8 +183,11 @@ class EpisodeBudgetController:
                 and self.wall_clock_overshoot_ms >= self.max_speculative_wall_clock_overshoot_ms
             ):
                 self._lockout("cumulative miss wall-clock threshold reached")
-            if self.max_aborted_branches is not None and self.reserved_branches >= self.max_aborted_branches:
-                self._lockout("speculative branch budget reached")
+            if (
+                self.max_aborted_branches is not None
+                and self.wasted_branches >= self.max_aborted_branches
+            ):
+                self._lockout("aborted branch budget reached")
             if (
                 self.max_wasted_continuation_tokens is not None
                 and self.reserved_wasted_tokens >= self.max_wasted_continuation_tokens
@@ -185,9 +199,39 @@ class EpisodeBudgetController:
         if type(branches) is not int or branches < 0:
             raise ValueError("branches must be a non-negative integer")
         with self._lock:
-            if self.wasted_branches + branches > self.reserved_branches:
-                raise ValueError("wasted branches cannot exceed reserved branches")
+            if branches > self.in_flight_branches:
+                raise ValueError("wasted branches cannot exceed in-flight reservations")
             self.wasted_branches += branches
+            self.in_flight_branches -= branches
+            if (
+                self.max_aborted_branches is not None
+                and self.wasted_branches >= self.max_aborted_branches
+            ):
+                self._lockout("aborted branch budget reached")
+
+    def release_branches(self, branches: int) -> None:
+        """Release reserved branches that completed without being aborted."""
+        if type(branches) is not int or branches < 0:
+            raise ValueError("released branches must be a non-negative integer")
+        with self._lock:
+            if branches > self.in_flight_branches:
+                raise ValueError("released branches cannot exceed in-flight reservations")
+            self.in_flight_branches -= branches
+
+    def settle_branches(self, reserved: int, wasted: int) -> None:
+        """Settle one completed speculative request against its reservation."""
+        if type(reserved) is not int or type(wasted) is not int or not 0 <= wasted <= reserved:
+            raise ValueError("invalid branch settlement")
+        with self._lock:
+            if reserved > self.in_flight_branches:
+                raise ValueError("settled branches cannot exceed in-flight reservations")
+            self.in_flight_branches -= reserved
+            self.wasted_branches += wasted
+            if (
+                self.max_aborted_branches is not None
+                and self.wasted_branches >= self.max_aborted_branches
+            ):
+                self._lockout("aborted branch budget reached")
 
     def lockout(self, reason: str) -> None:
         with self._lock:
@@ -199,6 +243,7 @@ class EpisodeBudgetController:
             self.state = EpisodeBudgetState.ACTIVE
             self.lockout_reason = None
             self.reserved_branches = 0
+            self.in_flight_branches = 0
             self.wasted_branches = 0
             self.reserved_wasted_tokens = 0
             self.consecutive_misses = 0
@@ -212,6 +257,7 @@ class EpisodeBudgetController:
                 "state": self.state.value,
                 "lockout_reason": self.lockout_reason,
                 "reserved_branches": self.reserved_branches,
+                "in_flight_branches": self.in_flight_branches,
                 "wasted_branches": self.wasted_branches,
                 "reserved_wasted_tokens": self.reserved_wasted_tokens,
                 "max_aborted_branches": self.max_aborted_branches,

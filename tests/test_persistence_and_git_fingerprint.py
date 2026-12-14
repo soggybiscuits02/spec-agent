@@ -52,7 +52,7 @@ def test_git_workspace_fingerprint_tracks_head_diff_and_untracked_contents(tmp_p
     git(root, "add", "tracked.txt")
     git(root, "commit", "-qm", "init")
 
-    fingerprint = GitWorkspaceFingerprint(root)
+    fingerprint = GitWorkspaceFingerprint(root, ttl_seconds=0)
     initial = fingerprint()
     assert isinstance(initial, str)
 
@@ -69,6 +69,20 @@ def test_git_workspace_fingerprint_tracks_head_diff_and_untracked_contents(tmp_p
     os.utime(untracked, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
     second_untracked_digest = fingerprint()
     assert second_untracked_digest and second_untracked_digest != first_untracked_digest
+
+
+def test_git_fingerprint_reuses_recent_digest_within_short_ttl(tmp_path, monkeypatch):
+    fingerprint = GitWorkspaceFingerprint(tmp_path, ttl_seconds=1.0)
+    calls = []
+
+    def compute(_call=None):
+        calls.append(1)
+        return "digest"
+
+    monkeypatch.setattr(fingerprint, "_compute", compute)
+    assert fingerprint() == "digest"
+    assert fingerprint() == "digest"
+    assert len(calls) == 1
 
 
 def test_git_workspace_fingerprint_fails_closed_for_oversized_snapshot(tmp_path):

@@ -27,6 +27,28 @@ def test_episode_budget_reserves_enforceable_work_and_latches():
     assert budget.metrics()["wasted_branches"] == 0
 
 
+def test_in_flight_reservations_temporarily_consume_capacity_without_lockout():
+    budget = EpisodeBudgetController(max_aborted_branches=2)
+    assert budget.reserve(2, max_tokens_per_branch=None)
+    assert budget.admissible_branch_count(1, max_tokens_per_branch=None) == 0
+    assert not budget.locked_out
+    budget.settle_branches(reserved=2, wasted=0)
+    assert budget.admissible_branch_count(1, max_tokens_per_branch=None) == 1
+
+
+def test_verified_hits_do_not_consume_aborted_branch_budget():
+    budget = EpisodeBudgetController(max_aborted_branches=3)
+    for _ in range(20):
+        assert budget.reserve(1, max_tokens_per_branch=None)
+        budget.settle_branches(reserved=1, wasted=0)
+        budget.record_outcome(verified=True)
+    metrics = budget.metrics()
+    assert metrics["hits"] == 20
+    assert metrics["wasted_branches"] == 0
+    assert metrics["in_flight_branches"] == 0
+    assert not budget.locked_out
+
+
 def test_missing_target_token_cap_fails_closed_when_token_budget_configured():
     budget = EpisodeBudgetController(max_wasted_continuation_tokens=10)
     assert budget.admissible_branch_count(1, max_tokens_per_branch=None) == 0

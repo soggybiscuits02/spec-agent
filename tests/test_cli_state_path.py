@@ -9,9 +9,12 @@ from spec_agent import cli
 async def test_wrap_state_path_alias_and_mcp_environment_default(monkeypatch):
     wrap = cli._parser().parse_args([
         "wrap", "--upstream", "https://example.invalid/v1", "--workspace", ".",
-        "--state-path", "/tmp/spec-agent-state.json", "--", "echo", "ok",
+        "--state-path", "/tmp/spec-agent-state.json", "--max-prefetch-branches", "2",
+        "--max-concurrent-prefetches", "3", "--", "echo", "ok",
     ])
     assert wrap.bayesian_state_file == "/tmp/spec-agent-state.json"
+    assert wrap.max_prefetch_branches == 2
+    assert wrap.max_concurrent_prefetches == 3
 
     captured = {}
 

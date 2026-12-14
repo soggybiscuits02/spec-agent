@@ -38,9 +38,12 @@ def _parser() -> argparse.ArgumentParser:
     wrap.add_argument("--host", default="127.0.0.1", help="loopback bind address (default: 127.0.0.1)")
     wrap.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     wrap.add_argument("--max-concurrent-requests", type=int, default=32)
+    wrap.add_argument("--max-concurrent-prefetches", type=int, default=8, help="maximum active speculative HTTP branches")
     wrap.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
     wrap.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
     wrap.add_argument("--max-parallel-tools", type=int, default=4)
+    wrap.add_argument("--max-prefetch-branches", type=int, choices=range(1, 17), default=1, help="maximum single-tool speculative candidates (1–16)")
+    wrap.add_argument("--prefetch-compute-weight-ms-per-unit", type=float, default=0.0, help="optional gate penalty per speculative branch compute unit")
     wrap.add_argument("--workspace", default=None, help="optional workspace root for shared persistent prediction state")
     wrap.add_argument("--state-path", "--bayesian-state-file", dest="bayesian_state_file", default=None, help="persistent predictor state path shared with mcp-wrap; requires --workspace")
     wrap.add_argument("--protocol", choices=("openai", "anthropic", "auto"), default="openai")
@@ -56,9 +59,12 @@ def _add_proxy_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--max-request-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-concurrent-requests", type=int, default=32)
+    parser.add_argument("--max-concurrent-prefetches", type=int, default=8, help="maximum active speculative HTTP branches")
     parser.add_argument("--prefetch-ttl-ms", type=int, default=10_000)
     parser.add_argument("--parallel-safe-tool", action="append", default=[], help="explicitly allow a tool name for parallel prefetch (repeatable)")
     parser.add_argument("--max-parallel-tools", type=int, default=4)
+    parser.add_argument("--max-prefetch-branches", type=int, choices=range(1, 17), default=1, help="maximum single-tool speculative candidates (1–16)")
+    parser.add_argument("--prefetch-compute-weight-ms-per-unit", type=float, default=0.0, help="optional gate penalty per speculative branch compute unit")
     parser.add_argument("--workspace", default=None, help="optional workspace root for shared persistent prediction state")
     parser.add_argument("--bayesian-state-file", default=None, help="persistent predictor state path; requires --workspace")
 
@@ -76,10 +82,13 @@ def _make_proxy(args: argparse.Namespace, *, port: int | None = None) -> OpenAIC
         port=args.port if port is None else port,
         max_request_bytes=args.max_request_bytes,
         max_concurrent_requests=args.max_concurrent_requests,
+        max_concurrent_prefetches=getattr(args, "max_concurrent_prefetches", 8),
         prefetch_ttl_ms=getattr(args, "prefetch_ttl_ms", 10_000),
         enabled_protocols=enabled_protocols,
         parallel_safe_tools=set(getattr(args, "parallel_safe_tool", [])),
         max_parallel_tools=getattr(args, "max_parallel_tools", 4),
+        max_prefetch_branches=getattr(args, "max_prefetch_branches", 1),
+        prefetch_compute_weight_ms_per_unit=getattr(args, "prefetch_compute_weight_ms_per_unit", 0.0),
         workspace_root=getattr(args, "workspace", None),
         bayesian_state_file=getattr(args, "bayesian_state_file", None),
     )
