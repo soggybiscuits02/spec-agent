@@ -188,8 +188,11 @@ def _has_content_or_tool(event: dict[str, Any]) -> bool:
     return event.get("type") in {"content_block_delta", "message_start"} and bool(event.get("delta"))
 
 
-def _openai_extract(events: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], str]:
+def _openai_extract(
+    events: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], str, str | None]:
     content = ""
+    content_seen = False
     calls: dict[int, dict[str, Any]] = {}
     for event in events:
         choices = event.get("choices", [])
@@ -197,7 +200,10 @@ def _openai_extract(events: list[dict[str, Any]]) -> tuple[str, list[dict[str, A
             delta = choice.get("delta", {}) if isinstance(choice, dict) else {}
             if not isinstance(delta, dict):
                 continue
-            content += delta.get("content") or ""
+            fragment = delta.get("content")
+            if isinstance(fragment, str):
+                content += fragment
+                content_seen = True
             for item in delta.get("tool_calls", []):
                 if not isinstance(item, dict):
                     continue
@@ -210,15 +216,25 @@ def _openai_extract(events: list[dict[str, Any]]) -> tuple[str, list[dict[str, A
                     call["arguments"] += function.get("arguments") or ""
     normalized = []
     for _, call in sorted(calls.items()):
+        raw_arguments = call["arguments"] or "{}"
         try:
-            arguments = json.loads(call["arguments"] or "{}")
+            arguments = json.loads(raw_arguments)
         except json.JSONDecodeError:
             arguments = {}
-        normalized.append({"id": call["id"], "name": call["name"], "arguments": arguments})
-    return content, normalized, "openai"
+        normalized.append({
+            "id": call["id"],
+            "name": call["name"],
+            "arguments": arguments,
+            # Echo the exact streamed argument bytes back on the next turn so
+            # exact prefix matching can succeed against real providers.
+            "arguments_raw": raw_arguments,
+        })
+    return content, normalized, "openai", (content if content_seen else None)
 
 
-def _anthropic_extract(events: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], str]:
+def _anthropic_extract(
+    events: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], str, str | None]:
     content = ""
     calls: dict[int, dict[str, Any]] = {}
     for event in events:
@@ -246,7 +262,7 @@ def _anthropic_extract(events: list[dict[str, Any]]) -> tuple[str, list[dict[str
             except json.JSONDecodeError:
                 call["arguments"] = {}
         normalized.append(call)
-    return content, normalized, "anthropic"
+    return content, normalized, "anthropic", None
 
 
 def _tool_schema(protocol: str) -> list[dict[str, Any]]:
@@ -285,15 +301,25 @@ def _request_turn(endpoint: str, protocol: str, headers: dict[str, str], body: d
     events, ttft = _sse_json_events(response, started)
     response.close()
     elapsed = (time.perf_counter() - started) * 1000
-    content, calls, _ = (_openai_extract(events) if protocol == "openai" else _anthropic_extract(events))
-    return content, calls, elapsed, ttft
+    content, calls, _, assistant_content = (
+        _openai_extract(events) if protocol == "openai" else _anthropic_extract(events)
+    )
+    return content, calls, elapsed, ttft, assistant_content
 
 
-def _append_tool_results(protocol: str, body: dict[str, Any], assistant: dict[str, Any], calls: list[dict[str, Any]], outputs: list[str]) -> None:
+def _append_tool_results(
+    protocol: str,
+    body: dict[str, Any],
+    assistant_content: str | None,
+    calls: list[dict[str, Any]],
+    outputs: list[str],
+) -> None:
     if protocol == "openai":
-        body["messages"].append({"role": "assistant", "content": None, "tool_calls": [
+        body["messages"].append({"role": "assistant", "content": assistant_content, "tool_calls": [
             {"id": call["id"], "type": "function", "function": {
-                "name": call["name"], "arguments": json.dumps(call["arguments"], separators=(",", ":")),
+                "name": call["name"],
+                "arguments": call.get("arguments_raw")
+                or json.dumps(call["arguments"], separators=(",", ":")),
             }} for call in calls
         ]})
         body["messages"].extend({"role": "tool", "tool_call_id": call["id"], "content": output}
@@ -318,10 +344,11 @@ def _run_trial(
     diagnostics: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[Metrics, dict[str, Any] | None]:
     metrics = Metrics([], [], [], [])
-    diagnostics: dict[str, Any] | None = None
     for _ in range(steps):
         body = _initial_body(protocol, model)
-        content, calls, elapsed, ttft = _request_turn(endpoint, protocol, headers, body)
+        content, calls, elapsed, ttft, assistant_content = _request_turn(
+            endpoint, protocol, headers, body
+        )
         metrics.round_trip_ms.append(elapsed)
         metrics.content_turns += bool(content)
         if not calls:
@@ -337,9 +364,11 @@ def _run_trial(
             command = call["arguments"].get("command")
             outputs.append(_run_readonly(command) if command in ALLOWED_COMMANDS else
                            '{"exit_code":126,"output":"rejected command outside allowlist"}')
-        _append_tool_results(protocol, body, {}, calls, outputs)
+        _append_tool_results(protocol, body, assistant_content, calls, outputs)
         before = diagnostics() if diagnostics is not None else None
-        content, next_calls, elapsed, ttft = _request_turn(endpoint, protocol, headers, body)
+        content, next_calls, elapsed, ttft, _ = _request_turn(
+            endpoint, protocol, headers, body
+        )
         after = diagnostics() if diagnostics is not None else None
         metrics.round_trip_ms.append(elapsed)
         metrics.content_turns += bool(content)
@@ -352,7 +381,7 @@ def _run_trial(
                     metrics.miss_next_turn_ttft_ms.append(ttft)
         # Deliberately stop after one local tool batch; this benchmark does not
         # execute further tool requests from the continuation.
-    return metrics, diagnostics
+    return metrics, None
 
 
 class _ProxyThread:
