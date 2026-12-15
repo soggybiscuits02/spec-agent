@@ -247,3 +247,182 @@ def canonicalize_cargo_test_output(output: str) -> str:
     ending = raw_line[len(content):]
     lines[index] = match.group(1) + " finished in <duration>" + match.group(3) + ending
     return rewrap("".join(lines))
+
+
+_CLEAN_PYTEST_SUMMARY = re.compile(
+    r"^=+\s*(?P<count_wrapped>\d+) passed in \d+(?:\.\d+)?s\s*=+$|"
+    r"^\s*(?P<count_plain>\d+) passed in \d+(?:\.\d+)?s\s*$"
+)
+_PYTEST_PROGRESS = re.compile(r"^(?P<dots>\.+)\s*(?:\[\s*100%\])?$")
+_PYTEST_FILE_PROGRESS = re.compile(
+    r"^[\w./\\-]+\.py\s+(?P<dots>\.+)\s+\[\s*100%\]$"
+)
+_PYTEST_COLLECTION = re.compile(r"^collected (?P<count>\d+) items?$")
+_PYTEST_BANNERS = (
+    # This cosmetic heading contains no environment or configuration values.
+    re.compile(r"^=+ test session starts =+$"),
+    re.compile(r"^=+ [\d]+ passed in [\d.]+s =+$"),
+)
+_UNITTEST_PLAIN_SUMMARY = re.compile(
+    r"^Ran (?P<count>\d+) tests? in \d+(?:\.\d+)?s$"
+)
+_CARGO_RUNNING = re.compile(r"^running (?P<count>\d+) tests?$")
+_CARGO_TEST_OK = re.compile(r"^test [\w:./-]+ \.\.\. ok$")
+_CARGO_CLEAN_SUMMARY = re.compile(
+    r"^test result: ok\. (?P<count>\d+) passed; 0 failed; 0 ignored; "
+    r"0 measured; 0 filtered out; finished in \d+(?:\.\d+)?s$"
+)
+
+
+def _clean_pytest_pass(stdout: str) -> str | None:
+    lines = stdout.splitlines()
+    significant = [(index, line.rstrip("\r")) for index, line in enumerate(lines) if line.strip()]
+    if not significant:
+        return None
+    summary_index, summary_line = significant[-1]
+    match = _CLEAN_PYTEST_SUMMARY.fullmatch(summary_line)
+    if match is None:
+        return None
+    count = int(match.group("count_wrapped") or match.group("count_plain"))
+    if count < 1:
+        return None
+    seen_collected: int | None = None
+    progress_dots = 0
+    for _, line in significant[:-1]:
+        collection = _PYTEST_COLLECTION.fullmatch(line)
+        if collection:
+            if seen_collected is not None:
+                return None
+            seen_collected = int(collection.group("count"))
+            continue
+        progress = _PYTEST_PROGRESS.fullmatch(line) or _PYTEST_FILE_PROGRESS.fullmatch(line)
+        if progress:
+            progress_dots += len(progress.group("dots"))
+            continue
+        if any(pattern.fullmatch(line) for pattern in _PYTEST_BANNERS):
+            continue
+        return None
+    if seen_collected is not None and seen_collected != count:
+        return None
+    if progress_dots and progress_dots != count:
+        return None
+    if seen_collected is not None and progress_dots and seen_collected != progress_dots:
+        return None
+    # Blank lines are permitted only as runner separators; every nonblank line
+    # above the summary has already passed the strict allowlist.
+    return f"{count} passed"
+
+
+def _clean_unittest_pass(stdout: str) -> str | None:
+    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    nonblank = [(index, line) for index, line in enumerate(lines) if line.strip()]
+    if len(nonblank) < 2 or nonblank[-1][1] != "OK":
+        return None
+    ran_index, ran_line = nonblank[-2]
+    ran = _UNITTEST_PLAIN_SUMMARY.fullmatch(ran_line)
+    if ran is None:
+        return None
+    count = int(ran.group("count"))
+    if count < 1:
+        return None
+    for _, line in nonblank[:-2]:
+        if line == "." * count or (line and set(line) == {"-"} and len(line) >= 10):
+            continue
+        return None
+    return f"Ran {count} tests\n\nOK"
+
+
+def _clean_cargo_pass(stdout: str) -> str | None:
+    lines = [line.rstrip("\r") for line in stdout.splitlines()]
+    nonblank = [(index, line) for index, line in enumerate(lines) if line.strip()]
+    if not nonblank:
+        return None
+    summary_match = _CARGO_CLEAN_SUMMARY.fullmatch(nonblank[-1][1])
+    if summary_match is None:
+        return None
+    count = int(summary_match.group("count"))
+    if count < 1:
+        return None
+    running_counts = [
+        int(match.group("count"))
+        for _, line in nonblank[:-1]
+        if (match := _CARGO_RUNNING.fullmatch(line)) and match.group("count") is not None
+    ]
+    if len(running_counts) > 1 or (running_counts and running_counts[0] != count):
+        return None
+    for _, line in nonblank[:-1]:
+        if _CARGO_RUNNING.fullmatch(line) or _CARGO_TEST_OK.fullmatch(line):
+            continue
+        return None
+    if sum(bool(_CARGO_TEST_OK.fullmatch(line)) for _, line in nonblank[:-1]) not in (0, count):
+        return None
+    return (
+        f"test result: ok. {count} passed; 0 failed; 0 ignored; "
+        "0 measured; 0 filtered out"
+    )
+
+
+def _clean_pass_summary(stdout: str) -> str | None:
+    for parser in (_clean_pytest_pass, _clean_unittest_pass, _clean_cargo_pass):
+        result = parser(stdout)
+        if result is not None:
+            return result
+    return None
+
+
+def canonicalize_clean_pass_summary(output: str) -> str:
+    """Project only clean, recognized successful test output to a summary.
+
+    Unknown lines, diagnostics, warnings, stderr, skipped/failed outcomes, and
+    nonzero exit envelopes are returned unchanged. Plain runner stdout is
+    accepted only when its final success footer and every preceding nonblank
+    line match the narrow recognized boilerplate grammar below. JSON envelopes
+    must contain an explicit zero exit status and no fields beyond status,
+    output, and optional empty stderr.
+    """
+    if not isinstance(output, str):
+        return output
+    envelope = _envelope(output)
+    if envelope is not None:
+        exit_code, stdout, stderr = envelope
+        if exit_code != 0 or stderr:
+            return output
+        summary = _clean_pass_summary(stdout)
+        if summary is None:
+            return output
+        return f"exit_code: 0\nstdout:\n{summary}\nstderr:\n"
+
+    if output.lstrip().startswith("{"):
+        try:
+            payload = json.loads(output, object_pairs_hook=_object_without_duplicates)
+        except (json.JSONDecodeError, ValueError):
+            return output
+        if not isinstance(payload, dict):
+            return output
+        exit_keys = [key for key in _JSON_EXIT_KEYS if key in payload]
+        output_keys = [key for key in _JSON_STDOUT_KEYS if key in payload]
+        allowed = set(exit_keys + output_keys + (["stderr"] if "stderr" in payload else []))
+        if (
+            len(exit_keys) != 1
+            or len(output_keys) != 1
+            or set(payload) != allowed
+            or type(payload[exit_keys[0]]) is not int
+            or payload[exit_keys[0]] != 0
+            or not isinstance(payload[output_keys[0]], str)
+            or ("stderr" in payload and payload["stderr"] != "")
+        ):
+            return output
+        summary = _clean_pass_summary(payload[output_keys[0]])
+        if summary is None:
+            return output
+        payload[output_keys[0]] = summary
+        try:
+            return json.dumps(
+                payload, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False, allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            return output
+
+    summary = _clean_pass_summary(output)
+    return summary if summary is not None else output

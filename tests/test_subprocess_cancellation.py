@@ -17,8 +17,15 @@ def test_uncollected_return_code_is_not_reported_as_success(tmp_path: Path, monk
         class UncollectedProcess:
             returncode = None
 
-            async def communicate(self):
-                return b"done\n", b""
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                self.stderr = asyncio.StreamReader()
+                self.stdout.feed_data(b"done\n")
+                self.stdout.feed_eof()
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return None
 
         async def fake_create_subprocess_exec(*_args, **_kwargs):
             return UncollectedProcess()
@@ -59,5 +66,26 @@ def test_cancelling_subprocess_tool_kills_child_process_group(tmp_path: Path):
             await task
         await asyncio.sleep(0.65)
         assert not delayed_marker.exists()
+
+    asyncio.run(run())
+
+
+def test_subprocess_output_is_capped_while_both_pipes_are_drained(tmp_path: Path):
+    async def run() -> None:
+        amount = 4 * 1024 * 1024
+        script = (
+            "import sys; "
+            f"sys.stdout.write('o' * {amount}); sys.stderr.write('e' * {amount})"
+        )
+        tool = SubprocessTool(
+            {"noisy": lambda _args: [sys.executable, "-c", script]},
+            cwd=tmp_path,
+            max_output_bytes=256,
+        )
+        output = await tool(ToolCall("noisy", {}))
+        assert "o" * 256 in output
+        assert "e" * 256 in output
+        assert output.count("...[truncated after 256 bytes]") == 2
+        assert len(output) < 800
 
     asyncio.run(run())

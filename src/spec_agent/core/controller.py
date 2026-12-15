@@ -9,7 +9,10 @@ Protocol adapters remain responsible for parsing and committing histories.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+if TYPE_CHECKING:
+    from .synthesizer import SummaryCandidates
 
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .prediction import OutcomePrediction
@@ -52,6 +55,33 @@ class TurnSpeculationController:
             if matches(candidate, actual):
                 return index
         return None
+
+    @staticmethod
+    def counterfactual_predictions(
+        candidates: Sequence[SummaryCandidates],
+        *,
+        transition_confidence: float,
+        max_branches: int,
+    ) -> list[OutcomePrediction]:
+        """Convert explicit summary hypotheses into capped branch predictions.
+
+        ``transition_confidence`` is caller policy, not learned calibration.
+        The candidate is usable only through the caller's strict observation
+        canonicalizer and ordinary verifier.
+        """
+        if not 0.5 < transition_confidence <= 1.0:
+            raise ValueError("transition_confidence must be in (0.5, 1]")
+        if type(max_branches) is not int or not 1 <= max_branches <= 2:
+            raise ValueError("counterfactual max_branches must be 1 or 2")
+        if not candidates:
+            return []
+        first = candidates[0]
+        predictions = [OutcomePrediction(first.predicted_pass_summary, transition_confidence)]
+        if max_branches == 2 and transition_confidence < 1.0:
+            predictions.append(
+                OutcomePrediction(first.previous_failure_output, 1.0 - transition_confidence)
+            )
+        return predictions
 
     @staticmethod
     def canonical_match(predicted: str, actual: str, canonicalize: Callable[[str], str]) -> bool:
