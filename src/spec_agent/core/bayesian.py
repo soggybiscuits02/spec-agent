@@ -18,10 +18,10 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable
 
+from .portable_lock import fsync_parent_directory, interprocess_lock, set_private_file_mode
 from .prediction import OutcomePrediction
 
 
@@ -280,26 +280,10 @@ class BayesianOutcomeModel:
         except (AttributeError, TypeError, ValueError) as exc:
             raise TypeError("call name and arguments must be JSON-serializable") from exc
 
-    @contextmanager
-    def _file_lock(self) -> Iterator[None]:
+    def _file_lock(self):
         assert self.persistence_path is not None
-        path = self.persistence_path
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = path.with_suffix(path.suffix + ".lock")
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(descriptor, 0o600)
-        try:
-            try:
-                import fcntl
-            except ImportError as exc:
-                raise RuntimeError("persistent Bayesian state requires fcntl.flock support") from exc
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
+        lock_path = self.persistence_path.with_suffix(self.persistence_path.suffix + ".lock")
+        return interprocess_lock(lock_path)
 
     def _current_workspace_fingerprint(self) -> str | None:
         provider = self._workspace_fingerprint_provider
@@ -330,7 +314,7 @@ class BayesianOutcomeModel:
         if not path.exists():
             return {}, None
         metadata = path.stat()
-        if stat.S_IMODE(metadata.st_mode) & 0o077:
+        if os.name != "nt" and stat.S_IMODE(metadata.st_mode) & 0o077:
             raise PermissionError("Bayesian state file must not be accessible by group or other users")
         if metadata.st_size > self.max_state_bytes:
             raise ValueError("Bayesian state file exceeds max_state_bytes")
@@ -478,17 +462,13 @@ class BayesianOutcomeModel:
                     prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
                 )
                 try:
-                    os.fchmod(descriptor, 0o600)
+                    set_private_file_mode(descriptor)
                     with os.fdopen(descriptor, "wb") as destination:
                         destination.write(payload)
                         destination.flush()
                         os.fsync(destination.fileno())
                     os.replace(temporary_name, path)
-                    directory_fd = os.open(path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    fsync_parent_directory(path.parent)
                 finally:
                     if os.path.exists(temporary_name):
                         os.unlink(temporary_name)

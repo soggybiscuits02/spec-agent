@@ -21,13 +21,23 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 
+_FIND_COMMAND = ("find", ".", "-maxdepth", "2", "-type", "f")
+if os.name == "nt":
+    _FIND_COMMAND = (
+        sys.executable,
+        "-c",
+        "from pathlib import Path; root=Path('.'); "
+        "print('\\n'.join(str(p) for p in root.iterdir() if p.is_file()) + '\\n' + "
+        "'\\n'.join(str(p) for d in root.iterdir() if d.is_dir() for p in d.iterdir() if p.is_file()))",
+    )
+
 ALLOWED_COMMANDS: dict[str, tuple[str, ...]] = {
     "git status": ("git", "status", "--short"),
-    "find": ("find", ".", "-maxdepth", "2", "-type", "f"),
+    "find": _FIND_COMMAND,
     "pytest -q": (sys.executable, "-m", "pytest", "-q"),
 }
 TOOL_NAME = "run_readonly"
@@ -41,6 +51,8 @@ SYSTEM_PROMPT = (
 class Metrics:
     round_trip_ms: list[float]
     next_turn_ttft_ms: list[float]
+    hit_next_turn_ttft_ms: list[float]
+    miss_next_turn_ttft_ms: list[float]
     tool_turns: int = 0
     content_turns: int = 0
 
@@ -57,9 +69,53 @@ class Metrics:
         return {
             "round_trip_latency": stats(self.round_trip_ms),
             "next_turn_client_ttft": stats(self.next_turn_ttft_ms),
+            "verified_hit_next_turn_ttft": stats(self.hit_next_turn_ttft_ms),
+            "miss_next_turn_ttft": stats(self.miss_next_turn_ttft_ms),
             "tool_turns": self.tool_turns,
             "content_turns": self.content_turns,
         }
+
+
+def _proof_metrics(results: dict[str, Any]) -> dict[str, Any]:
+    """Compute descriptive latency ratios when both live traces provide samples.
+
+    No hidden-branch token telemetry currently exists, so token overhead stays
+    null instead of being inferred from only the caller-visible stream.
+    """
+    passthrough = results.get("passthrough", {})
+    speculative = results.get("speculative", {})
+    if "error" in passthrough or "error" in speculative:
+        return {
+            "hit_ttft_ms": None,
+            "step_speedup": None,
+            "miss_tax_pct": None,
+            "token_overhead_ratio": None,
+            "unavailable_reason": "both passthrough and speculative traces are required",
+        }
+
+    base = passthrough.get("next_turn_client_ttft", {})
+    spec = speculative.get("next_turn_client_ttft", {})
+    base_mean = base.get("mean_ms")
+    spec_mean = spec.get("mean_ms")
+    hit_mean = speculative.get("verified_hit_next_turn_ttft", {}).get("mean_ms")
+    miss_mean = speculative.get("miss_next_turn_ttft", {}).get("mean_ms")
+    speedup = (base_mean / spec_mean) if base_mean and spec_mean and spec_mean > 0 else None
+    miss_tax = (
+        ((miss_mean - base_mean) / base_mean) * 100
+        if miss_mean is not None and base_mean is not None and base_mean > 0
+        else None
+    )
+    return {
+        "hit_ttft_ms": hit_mean,
+        "step_speedup": speedup,
+        "miss_tax_pct": miss_tax,
+        "token_overhead_ratio": None,
+        "latency_basis": "unpaired means from caller-visible next-turn TTFT samples; descriptive only",
+        "token_overhead_unavailable_reason": (
+            "the proxy does not expose complete provider usage for all speculative branches, "
+            "including canceled/losing branches"
+        ),
+    }
 
 
 def _endpoint(value: str) -> tuple[str, str]:
@@ -253,8 +309,15 @@ def _append_tool_results(protocol: str, body: dict[str, Any], assistant: dict[st
         ]})
 
 
-def _run_trial(endpoint: str, protocol: str, model: str, headers: dict[str, str], steps: int) -> tuple[Metrics, dict[str, Any] | None]:
-    metrics = Metrics([], [])
+def _run_trial(
+    endpoint: str,
+    protocol: str,
+    model: str,
+    headers: dict[str, str],
+    steps: int,
+    diagnostics: Callable[[], dict[str, Any]] | None = None,
+) -> tuple[Metrics, dict[str, Any] | None]:
+    metrics = Metrics([], [], [], [])
     diagnostics: dict[str, Any] | None = None
     for _ in range(steps):
         body = _initial_body(protocol, model)
@@ -275,11 +338,18 @@ def _run_trial(endpoint: str, protocol: str, model: str, headers: dict[str, str]
             outputs.append(_run_readonly(command) if command in ALLOWED_COMMANDS else
                            '{"exit_code":126,"output":"rejected command outside allowlist"}')
         _append_tool_results(protocol, body, {}, calls, outputs)
+        before = diagnostics() if diagnostics is not None else None
         content, next_calls, elapsed, ttft = _request_turn(endpoint, protocol, headers, body)
+        after = diagnostics() if diagnostics is not None else None
         metrics.round_trip_ms.append(elapsed)
         metrics.content_turns += bool(content)
         if ttft is not None:
             metrics.next_turn_ttft_ms.append(ttft)
+            if before is not None and after is not None:
+                if after.get("hits", 0) > before.get("hits", 0):
+                    metrics.hit_next_turn_ttft_ms.append(ttft)
+                elif after.get("misses", 0) > before.get("misses", 0):
+                    metrics.miss_next_turn_ttft_ms.append(ttft)
         # Deliberately stop after one local tool batch; this benchmark does not
         # execute further tool requests from the continuation.
     return metrics, diagnostics
@@ -359,7 +429,11 @@ def main(argv: list[str] | None = None) -> int:
         for mode in modes:
             target = proxy_runner.endpoint if mode == "speculative" and proxy_runner else endpoint
             try:
-                metrics, _ = _run_trial(target, args.protocol, model, headers, args.steps)
+                metrics, _ = _run_trial(
+                    target, args.protocol, model, headers, args.steps,
+                    diagnostics=proxy_runner.diagnostics
+                    if mode == "speculative" and proxy_runner else None,
+                )
                 results[mode] = metrics.summary()
             except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
                 results[mode] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -372,8 +446,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({
         "protocol": args.protocol, "endpoint": endpoint, "steps": args.steps,
         "mode": args.mode, "results": results,
+        "proof_metrics": _proof_metrics(results),
         "proxy_diagnostics": diagnostics,
-        "note": "No speedup claim is made; compare traces from the configured live endpoints.",
+        "note": (
+            "Latency metrics are descriptive and unpaired; token overhead is null unless "
+            "complete provider usage for losing branches is instrumented. No speedup claim is made."
+        ),
     }, indent=2, sort_keys=True))
     return 0 if all("error" not in value for value in results.values()) else 1
 

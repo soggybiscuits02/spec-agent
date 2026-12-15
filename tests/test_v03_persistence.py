@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import stat
 
 from spec_agent.core.bayesian import BayesianOutcomeModel
@@ -36,7 +37,8 @@ def test_concurrent_processes_merge_only_their_deltas(tmp_path):
         assert process.exitcode == 0
 
     lock_path = state_path.with_suffix(state_path.suffix + ".lock")
-    assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
     model = BayesianOutcomeModel(
         lambda _call: "call-context",
         persistence_path=state_path,

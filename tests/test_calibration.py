@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import stat
 
 import pytest
@@ -58,7 +59,8 @@ def test_calibration_metrics_persist_atomically_and_invalidate_on_workspace_dige
         "inspect", [OutcomePrediction("expected", 0.9)], "expected",
         selected_lower_bound=0.8, selected_hit=True,
     )
-    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
     state_text = state_path.read_text()
     assert "expected" not in state_text  # persisted metrics omit raw outcome text
     reloaded = CalibrationAuditor(

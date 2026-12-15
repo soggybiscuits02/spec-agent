@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
@@ -11,7 +10,6 @@ from spec_agent.core.engine import ToolCall
 from spec_agent.tools.subprocess import SubprocessTool
 
 
-@pytest.mark.skipif(os.name != "posix", reason="process-group teardown test requires POSIX")
 def test_uncollected_return_code_is_not_reported_as_success(tmp_path: Path, monkeypatch):
     async def run() -> None:
         class UncollectedProcess:

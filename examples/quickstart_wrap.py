@@ -141,6 +141,9 @@ class DemoTargetHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Connection", "close")
         self.end_headers()
+        # This mock serves exactly one request per connection; make socket
+        # teardown explicit so threaded-server shutdown cannot await keep-alive.
+        self.close_connection = True
         try:
             self.wfile.write(payload)
             self.wfile.flush()
@@ -216,7 +219,7 @@ def _send_request(port: int, messages: list[dict[str, Any]]) -> tuple[dict[str, 
 
 def _run_pytest() -> str:
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q"],
+        [sys.executable, "-m", "pytest", "-q", "tests/test_runtime.py"],
         cwd=ROOT,
         env=os.environ.copy(),
         capture_output=True,
@@ -246,6 +249,7 @@ def _assistant_tool_message(call: dict[str, Any]) -> dict[str, Any]:
 async def _run_demo() -> None:
     DemoTargetHandler.forwarded_tool_outputs.clear()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), DemoTargetHandler)
+    upstream.daemon_threads = True
     upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     upstream_thread.start()
     proxy = OpenAIChatCompletionsProxy(
@@ -255,7 +259,7 @@ async def _run_demo() -> None:
         prefetch_ttl_ms=15_000,
     )
     await proxy.start()
-    history: list[dict[str, Any]] = [{"role": "user", "content": "Run the repository tests."}]
+    history: list[dict[str, Any]] = [{"role": "user", "content": "Run the designated pytest runtime smoke tests."}]
     rows: list[tuple[str, float, float]] = []
     forced_failure = ROOT / "tests" / f"test_quickstart_forced_miss_{os.getpid()}.py"
     try:
@@ -300,10 +304,13 @@ async def _run_demo() -> None:
             "    assert False, 'quickstart forced speculative miss with traceback'\n",
             encoding="utf-8",
         )
-        environment = os.environ.copy()
-        environment["PYTEST_ADDOPTS"] = "-k quickstart_forced_miss --tb=long"
         failed = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q"], cwd=ROOT, env=environment,
+            [
+                sys.executable, "-m", "pytest", "-q",
+                "tests/test_runtime.py", str(forced_failure.relative_to(ROOT)),
+                "-k", "quickstart_forced_miss", "--tb=long",
+            ],
+            cwd=ROOT, env=os.environ.copy(),
             capture_output=True, text=True, check=False, timeout=40,
         )
         failing_output = (

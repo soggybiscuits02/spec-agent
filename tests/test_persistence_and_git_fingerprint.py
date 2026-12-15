@@ -24,7 +24,8 @@ def test_bayesian_state_persists_atomically_with_private_mode_and_reloads(tmp_pa
     first.observe(call, "actual-output")
 
     assert state_file.exists()
-    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
     assert not list(state_file.parent.glob("*.tmp"))
 
     second = BayesianOutcomeModel(fingerprint, persistence_path=state_file)

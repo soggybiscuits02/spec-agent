@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import signal
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,13 +94,18 @@ class SubprocessTool:
     async def _execute(self, argv: tuple[str, ...]) -> str:
         loop = asyncio.get_running_loop()
         started = loop.time()
+        creation_options: dict[str, Any] = {}
+        if os.name == "posix":
+            creation_options["start_new_session"] = True
+        elif os.name == "nt":
+            creation_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=self.cwd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=(os.name == "posix"),
+                **creation_options,
             )
         except OSError as exc:
             raise ToolExecutionError(f"could not start {argv[0]!r}: {exc}") from exc
@@ -161,11 +167,22 @@ class SubprocessTool:
     async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         if process.returncode is not None:
             return
+        if os.name == "nt":
+            # CREATE_NEW_PROCESS_GROUP alone does not provide a recursive kill.
+            # taskkill /T targets descendants; never interpolate user text here.
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/PID", str(process.pid), "/T", "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5.0)
+            except (OSError, asyncio.TimeoutError):
+                if process.returncode is None:
+                    process.kill()
+            return
         try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
+            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError:

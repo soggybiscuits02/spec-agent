@@ -267,14 +267,21 @@ async def test_prefetch_ttl_reaper_cancels_unclaimed_stream_and_records_waste():
     async def upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         _path, _headers, payload = await _read_http_request(reader)
         messages = payload.get("messages", [])
-        if messages and messages[-1].get("role") == "tool":
-            candidate_started.set()
+        try:
+            if messages and messages[-1].get("role") == "tool":
+                candidate_started.set()
+                try:
+                    await reader.read()
+                finally:
+                    candidate_closed.set()
+                return
+            await _write_http_sse(writer, OPENAI_TOOL_SSE)
+        finally:
+            writer.close()
             try:
-                await reader.read()
-            finally:
-                candidate_closed.set()
-            return
-        await _write_http_sse(writer, OPENAI_TOOL_SSE)
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
 
     server = await asyncio.start_server(upstream, "127.0.0.1", 0)
     upstream_port = server.sockets[0].getsockname()[1]
