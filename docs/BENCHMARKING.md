@@ -1,5 +1,15 @@
 # Benchmarking Protocol
 
+## Experimental counterfactual test-summary demo
+
+```bash
+python benchmarks/benchmark_bugfix_transition.py
+```
+
+This runs real pytest subprocesses against a temporary five-test project through local HTTP/SSE proxies. It compares a synthesis-disabled baseline (full pass output forwarded after the ordinary replay miss) with an explicitly opted-in clean-summary/counterfactual path, including a fixed mock-upstream prefetch and verified summary hit. It also executes a second fail/fix transition whose passing run emits a pytest warning; the strict projection refuses that output and the proxy falls back with the warning-bearing result intact. The trace checks a subsequent t+2 scoped history rewrite. Its snapshot is `benchmarks/results/bugfix_transition_2026-12-13.json`.
+
+This is one constructed mechanism trace, not a predictive hit-rate or quality estimate. The mock upstream is not a live model, and the reported local request wall time is not TTFT or end-to-end latency. The accepted candidate represents the explicitly configured summary observation, not equality with full pytest output. A candidate-summary match and an end-to-end model continuation splice are separate claims. Parsers abstain on unsupported or ambiguous footer formats.
+
 ## Included measurements
 
 ### Local end-to-end mechanism demo

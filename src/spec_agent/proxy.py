@@ -32,7 +32,10 @@ from spec_agent.proxy_coordinator import (
     _PendingToolTurn,
     _PrefetchCandidate,
 )
-from spec_agent.tools.canonicalize import canonicalize_pytest_output
+from spec_agent.tools.canonicalize import (
+    canonicalize_clean_pass_summary,
+    canonicalize_pytest_output,
+)
 from spec_agent.proxy_formats import FORMATS_BY_PATH, WireFormatAdapter
 from spec_agent.workspace_state import workspace_bayesian_state_path
 from spec_agent.proxy_turn import strict_json_loads
@@ -101,6 +104,9 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
         max_prefetch_branches: int | None = None,
         prefetch_compute_weight_ms_per_unit: float = 0.0,
         output_canonicalizer: Callable[[str], str] = canonicalize_pytest_output,
+        clean_pass_summary: bool = False,
+        enable_counterfactual_synthesis: bool = False,
+        counterfactual_transition_confidence: float | None = None,
         enable_session_rewrites: bool = True,
         workspace_root: str | None = None,
         bayesian_state_file: str | None = None,
@@ -119,6 +125,25 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
             max_speculative_branches = max_prefetch_branches
         if not math.isfinite(prefetch_compute_weight_ms_per_unit) or prefetch_compute_weight_ms_per_unit < 0:
             raise ValueError("prefetch_compute_weight_ms_per_unit must be finite and non-negative")
+        if type(clean_pass_summary) is not bool or type(enable_counterfactual_synthesis) is not bool:
+            raise TypeError("clean_pass_summary and enable_counterfactual_synthesis must be booleans")
+        if clean_pass_summary:
+            if output_canonicalizer is not canonicalize_pytest_output:
+                raise ValueError("clean_pass_summary cannot be combined with a custom output_canonicalizer")
+            output_canonicalizer = canonicalize_clean_pass_summary
+        if enable_counterfactual_synthesis:
+            if not clean_pass_summary:
+                raise ValueError("counterfactual synthesis requires clean_pass_summary=True")
+            if max_speculative_branches not in (1, 2):
+                raise ValueError("counterfactual synthesis supports at most two branches")
+            if (
+                type(counterfactual_transition_confidence) not in (int, float)
+                or not math.isfinite(counterfactual_transition_confidence)
+                or not 0.5 < counterfactual_transition_confidence <= 1.0
+            ):
+                raise ValueError("counterfactual_transition_confidence must be explicitly set in (0.5, 1]")
+        elif counterfactual_transition_confidence is not None:
+            raise ValueError("counterfactual confidence requires enable_counterfactual_synthesis=True")
         parsed = urlsplit(upstream_base_url)
         if (
             parsed.scheme not in {"http", "https"}
@@ -236,6 +261,9 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
             max_parallel_tools=self.max_parallel_tools,
             parallel_failure_delta=self.parallel_failure_delta,
             output_canonicalizer=output_canonicalizer,
+            clean_pass_summary=clean_pass_summary,
+            enable_counterfactual_synthesis=enable_counterfactual_synthesis,
+            counterfactual_transition_confidence=counterfactual_transition_confidence,
             enable_session_rewrites=enable_session_rewrites,
         )
 

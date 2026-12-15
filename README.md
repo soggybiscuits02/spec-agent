@@ -76,6 +76,21 @@ Alternating bimodal PASS/FAIL_A fixture:
 
 K=2 recovers 50 percentage points in this fixture by launching 12 additional candidates and charging 12 losing sibling branches. See [raw results](benchmarks/results/ablation_2026-12-13.json) and [benchmark methodology](docs/BENCHMARKING.md).
 
+## Opt-in clean test summaries (experimental)
+
+The transparent proxy can explicitly project only narrowly recognized, warning-free successful pytest, unittest, or Cargo output to a stable summary, and can retain a bounded prior test-failure summary by stable suite key across workspace-digest changes:
+
+```python
+proxy = OpenAIChatCompletionsProxy(
+    upstream_base_url,
+    clean_pass_summary=True,
+    enable_counterfactual_synthesis=True,
+    counterfactual_transition_confidence=0.8,
+)
+```
+
+The counterfactual path requires both flags and a caller-supplied workspace digest. It is disabled by default. Unknown lines, warnings, captured output, skips, nonzero exit status, stderr, or unsupported summaries remain unprojected and follow the ordinary miss/fallback path. The confidence is an explicit operator-supplied transition estimate—not a learned or calibrated probability. The local HTTP/SSE mechanism trace and its limits are documented in [benchmarking](docs/BENCHMARKING.md).
+
 ## Boundaries and safety
 
 - A speculative hit is only correct relative to the configured verifier/canonicalizer. Lossy abstraction can discard task-relevant evidence; verify outcomes before trusting an application-specific projection.

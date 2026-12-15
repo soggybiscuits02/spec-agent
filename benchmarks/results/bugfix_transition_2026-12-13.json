@@ -1,0 +1,28 @@
+{
+  "baseline": {
+    "prefetch_attempts": 0,
+    "speculative_hits": 0,
+    "full_pass_output_forwarded": true,
+    "client_tool_result_request_seconds": 0.00196469899992735,
+    "fallback_response": true
+  },
+  "failure_summary": "1 failed, 4 passed",
+  "synthesized_pass_summary": "5 passed",
+  "observed_pass_summary": "5 passed",
+  "candidate_prefetches": 2,
+  "verified_summary_matches": 1,
+  "speculative_hits": 1,
+  "speculative_misses": 1,
+  "third_turn_history_rewrite": true,
+  "warning_exit_code": 0,
+  "warning_was_not_canonicalized_and_was_forwarded": true,
+  "warning_fallback_response": true,
+  "client_result_request_seconds": 0.0020558530000016617,
+  "full_failure_vs_pass_output_equal": false,
+  "live_model_or_provider_ttft_measured": false,
+  "limitations": [
+    "One temporary pytest project, run through baseline and opt-in local proxy traces.",
+    "Fixed mock upstream; no live-model latency, quality, or provider-cancellation evidence.",
+    "A candidate summary match verifies only the opt-in observation projection, not full-output equality."
+  ]
+}

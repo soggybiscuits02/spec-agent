@@ -18,6 +18,7 @@ from spec_agent.core.calibration import CalibrationAuditor
 from spec_agent.core.controller import TurnSpeculationController
 from spec_agent.core.gate import AdaptiveSpeculationGate, GateDecision
 from spec_agent.core.prediction import OutcomePrediction
+from spec_agent.core.synthesizer import CounterfactualStateSynthesizer
 from spec_agent.proxy_buffer import InFlightSSEBuffer
 from spec_agent.proxy_formats import WireFormatAdapter
 from spec_agent.proxy_turn import (
@@ -84,6 +85,7 @@ class _PendingToolTurn:
     branch_count: int = 0
     observed_gap_ms: float = 0.0
     finished: bool = False
+    counterfactual_used: bool = False
 
 
 class TurnAheadProxyCoordinator:
@@ -113,6 +115,9 @@ class TurnAheadProxyCoordinator:
         max_parallel_tools: int = 4,
         parallel_failure_delta: float = 0.05,
         output_canonicalizer: Callable[[str], str] = canonicalize_pytest_output,
+        clean_pass_summary: bool = False,
+        enable_counterfactual_synthesis: bool = False,
+        counterfactual_transition_confidence: float | None = None,
         enable_session_rewrites: bool = True,
     ) -> None:
         if type(max_speculative_branches) is not int or not 1 <= max_speculative_branches <= 16:
@@ -141,6 +146,12 @@ class TurnAheadProxyCoordinator:
         if not callable(output_canonicalizer):
             raise ValueError("output_canonicalizer must be callable")
         self.output_canonicalizer = output_canonicalizer
+        self.clean_pass_summary = bool(clean_pass_summary)
+        self.enable_counterfactual_synthesis = bool(enable_counterfactual_synthesis)
+        self.counterfactual_transition_confidence = counterfactual_transition_confidence
+        self.counterfactual_synthesizer = (
+            CounterfactualStateSynthesizer() if self.enable_counterfactual_synthesis else None
+        )
         self.enable_session_rewrites = bool(enable_session_rewrites)
         self._session_rewrites: OrderedDict[
             tuple[str, str, tuple[str, ...], str], tuple[str, ...]
@@ -165,6 +176,8 @@ class TurnAheadProxyCoordinator:
             "session_rewrite_hits": 0,
             "prefetch_ready_lead_ms": 0.0,
             "prefetch_ready_lead_samples": 0,
+            "counterfactual_predictions": 0,
+            "counterfactual_summary_matches": 0,
         }
 
     @staticmethod
@@ -247,6 +260,18 @@ class TurnAheadProxyCoordinator:
                 rewritten += 1
                 self.stats["session_rewrite_hits"] += 1
         return rewritten
+
+    @staticmethod
+    def _synthesis_suite_key(
+        call: ContextualToolCall, auth_fingerprint: str, protocol: str
+    ) -> str:
+        return canonical_digest({
+            "kind": "counterfactual-test-summary-v1",
+            "protocol": protocol,
+            "auth": auth_fingerprint,
+            "tool": call.name,
+            "arguments": call.arguments,
+        })
 
     def _context_key(self, headers: list[tuple[str, str]]) -> str | None:
         value = self._header_value(headers, _WORKSPACE_DIGEST_HEADER)
@@ -415,11 +440,31 @@ class TurnAheadProxyCoordinator:
             predictions = []
             call_predictions = tuple(None for _ in calls)
             call_lower_bounds = tuple(None for _ in calls)
+        counterfactual_used = False
+        if (
+            not parallel
+            and not predictions
+            and self.enable_counterfactual_synthesis
+            and self.counterfactual_synthesizer is not None
+            and context is not None
+            and context.startswith(("workspace:", "caller:"))
+        ):
+            suite_key = self._synthesis_suite_key(calls[0], self._auth_fingerprint(headers), adapter.name)
+            synthesized = self.counterfactual_synthesizer.predict(suite_key, context)
+            predictions = self.turn_controller.counterfactual_predictions(
+                synthesized,
+                transition_confidence=float(self.counterfactual_transition_confidence),
+                max_branches=self.max_speculative_branches,
+            )
+            if predictions:
+                counterfactual_used = True
+                self.stats["counterfactual_predictions"] += len(predictions)
         if not parallel:
             unique_predictions: dict[str, OutcomePrediction] = {}
             for prediction in predictions:
                 unique_predictions.setdefault(prediction.output, prediction)
             predictions = list(unique_predictions.values())
+            call_predictions = (predictions[0] if predictions else None,)
         prediction_ms = (time.perf_counter() - started) * 1000
         cap = self._completion_cap(request_body)
         decision: GateDecision | None = None
@@ -562,6 +607,7 @@ class TurnAheadProxyCoordinator:
             gate_tool_name=gate_tool_name,
             parallel=parallel,
             branch_count=width,
+            counterfactual_used=counterfactual_used,
         )
         if width and (
             self.budget.locked_out
@@ -610,9 +656,13 @@ class TurnAheadProxyCoordinator:
         )
         lower_bounds = pending.call_lower_bounds or tuple(None for _ in calls)
         observations = pending.adapter.tool_result_observations(request_body)
-        observed_by_id = {
-            call_id: self.output_canonicalizer(observations[call_id])
+        raw_observed_by_id = {
+            call_id: observations[call_id]
             for call_id in tool_call_ids if call_id in observations
+        }
+        observed_by_id = {
+            call_id: self.output_canonicalizer(output)
+            for call_id, output in raw_observed_by_id.items()
         }
         self.stats["turns_observed"] += len(observed_by_id)
         call_by_id = dict(zip(tool_call_ids, calls))
@@ -626,6 +676,21 @@ class TurnAheadProxyCoordinator:
                 self.model.observe(call, output)
             except Exception:
                 pass
+            if (
+                not pending.parallel
+                and self.enable_counterfactual_synthesis
+                and self.counterfactual_synthesizer is not None
+                and pending.context_key is not None
+            ):
+                suite_key = self._synthesis_suite_key(
+                    call, pending.auth_fingerprint, pending.adapter.name
+                )
+                try:
+                    self.counterfactual_synthesizer.observe(
+                        suite_key, raw_observed_by_id[call_id], pending.context_key
+                    )
+                except (KeyError, TypeError, ValueError):
+                    self.counterfactual_synthesizer.clear(suite_key)
             if pending.parallel and prediction is not None:
                 try:
                     self.auditor.observe(
@@ -707,6 +772,8 @@ class TurnAheadProxyCoordinator:
             reusable = False
         if reusable:
             pending.accepted_outputs = outputs
+            if pending.counterfactual_used:
+                self.stats["counterfactual_summary_matches"] += 1
             return output_key, True, candidate
         return output_key, False, None
 

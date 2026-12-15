@@ -3,6 +3,7 @@
 from .base import AsyncTool
 from .canonicalize import (
     canonicalize_cargo_test_output,
+    canonicalize_clean_pass_summary,
     canonicalize_pytest_output,
     canonicalize_unittest_output,
     pytest_outcome_counts,
@@ -27,6 +28,7 @@ __all__ = [
     "WorkspaceSandbox",
     "SubprocessTool",
     "ToolExecutionError",
+    "canonicalize_clean_pass_summary",
     "canonicalize_pytest_output",
     "canonicalize_unittest_output",
     "canonicalize_cargo_test_output",

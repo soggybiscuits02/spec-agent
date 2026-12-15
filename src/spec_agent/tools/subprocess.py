@@ -104,23 +104,30 @@ class SubprocessTool:
         except OSError as exc:
             raise ToolExecutionError(f"could not start {argv[0]!r}: {exc}") from exc
 
+        assert process.stdout is not None and process.stderr is not None
+        stdout_task = asyncio.create_task(self._capture_limited(process.stdout))
+        stderr_task = asyncio.create_task(self._capture_limited(process.stderr))
+        wait_task = asyncio.create_task(process.wait())
+        completion = asyncio.gather(wait_task, stdout_task, stderr_task)
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(), timeout=self.timeout_seconds
+            _, stdout_capture, stderr_capture = await asyncio.wait_for(
+                completion, timeout=self.timeout_seconds
             )
         except asyncio.TimeoutError as exc:
             await self._kill_process_tree(process)
-            await process.communicate()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await process.wait()
             raise ToolExecutionError(
                 f"command timed out after {self.timeout_seconds:g}s: {argv!r}"
             ) from exc
         except asyncio.CancelledError:
             await self._kill_process_tree(process)
-            await process.communicate()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await process.wait()
             raise
 
-        stdout = self._decode_bounded(stdout_bytes)
-        stderr = self._decode_bounded(stderr_bytes)
+        stdout = self._format_capture(*stdout_capture)
+        stderr = self._format_capture(*stderr_capture)
         result = CommandResult(
             argv=argv,
             returncode=-1 if process.returncode is None else process.returncode,
@@ -129,6 +136,26 @@ class SubprocessTool:
             elapsed_seconds=loop.time() - started,
         )
         return result.as_tool_output()
+
+    async def _capture_limited(
+        self, stream: asyncio.StreamReader
+    ) -> tuple[bytes, bool]:
+        """Drain a pipe fully while retaining no more than the configured cap."""
+        retained = bytearray()
+        truncated = False
+        while chunk := await stream.read(64 * 1024):
+            remaining = self.max_output_bytes - len(retained)
+            if remaining > 0:
+                retained.extend(chunk[:remaining])
+            if len(chunk) > max(remaining, 0):
+                truncated = True
+        return bytes(retained), truncated
+
+    def _format_capture(self, value: bytes, truncated: bool) -> str:
+        text = value.decode("utf-8", errors="replace")
+        if truncated:
+            text += f"\n...[truncated after {self.max_output_bytes} bytes]"
+        return text
 
     @staticmethod
     async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
@@ -144,10 +171,3 @@ class SubprocessTool:
         except OSError:
             if process.returncode is None:
                 process.kill()
-
-    def _decode_bounded(self, value: bytes) -> str:
-        truncated = len(value) > self.max_output_bytes
-        text = value[: self.max_output_bytes].decode("utf-8", errors="replace")
-        if truncated:
-            text += f"\n...[truncated after {self.max_output_bytes} bytes]"
-        return text

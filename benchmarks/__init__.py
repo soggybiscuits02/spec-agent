@@ -1,1 +1,1 @@
-"""Executable benchmark harnesses for spec-agent."""
+"""Reproducible local benchmark scripts."""

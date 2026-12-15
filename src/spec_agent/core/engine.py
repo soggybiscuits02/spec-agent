@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from copy import deepcopy
@@ -89,6 +90,10 @@ class SpeculativeAgentEngine:
         episode_budget_controller: EpisodeBudgetController | None = None,
         llm_timeout_s: float | None = 30.0,
         predictor_timeout_s: float | None = 5.0,
+        clean_pass_summary: bool = False,
+        enable_counterfactual_synthesis: bool = False,
+        counterfactual_transition_confidence: float | None = None,
+        workspace_digest_provider: Callable[[ToolCall], str | None] | None = None,
     ) -> None:
         self.target_llm = target_llm
         self.world_model = speculative_world_model
@@ -100,6 +105,36 @@ class SpeculativeAgentEngine:
                 raise ValueError(f"{name} must be finite and positive or None")
         self.llm_timeout_s = llm_timeout_s
         self.predictor_timeout_s = predictor_timeout_s
+        if type(clean_pass_summary) is not bool or type(enable_counterfactual_synthesis) is not bool:
+            raise TypeError("clean_pass_summary and enable_counterfactual_synthesis must be booleans")
+        if clean_pass_summary and VerificationMode(verification_mode) is not VerificationMode.EXACT:
+            raise ValueError("clean_pass_summary currently requires exact verification mode")
+        if enable_counterfactual_synthesis:
+            if not clean_pass_summary:
+                raise ValueError("counterfactual synthesis requires clean_pass_summary=True")
+            if max_speculative_branches > 2:
+                raise ValueError("counterfactual synthesis supports at most two branches")
+            if type(counterfactual_transition_confidence) not in (int, float) or not (
+                math.isfinite(counterfactual_transition_confidence)
+                and 0.5 < counterfactual_transition_confidence <= 1.0
+            ):
+                raise ValueError("counterfactual_transition_confidence must be explicitly set in (0.5, 1]")
+            if not callable(workspace_digest_provider):
+                raise ValueError("counterfactual synthesis requires workspace_digest_provider")
+        elif counterfactual_transition_confidence is not None or workspace_digest_provider is not None:
+            raise ValueError("counterfactual configuration requires enable_counterfactual_synthesis=True")
+        self.clean_pass_summary = clean_pass_summary
+        self.enable_counterfactual_synthesis = enable_counterfactual_synthesis
+        self.counterfactual_transition_confidence = counterfactual_transition_confidence
+        self.workspace_digest_provider = workspace_digest_provider
+        self._observation_canonicalizer = lambda value: value
+        self._counterfactual_synthesizer = None
+        if clean_pass_summary or enable_counterfactual_synthesis:
+            from spec_agent.tools.canonicalize import canonicalize_clean_pass_summary
+            self._observation_canonicalizer = canonicalize_clean_pass_summary
+        if enable_counterfactual_synthesis:
+            from .synthesizer import CounterfactualStateSynthesizer
+            self._counterfactual_synthesizer = CounterfactualStateSynthesizer()
         self.verification_mode = verification_mode
         self.verifier = verifier or VerificationGate()
         self.turn_controller = TurnSpeculationController()
@@ -622,19 +657,41 @@ class SpeculativeAgentEngine:
             return value if isinstance(value, str) and value else "context-unavailable"
         return "default"
 
-    def _observe_real_output(self, call: ToolCall, output: str) -> None:
-        """Feed actual observations to optional synchronous online predictors."""
-        self._predictor_observation_error = None
-        observer = getattr(self.world_model, "observe", None)
-        if not callable(observer):
-            return
+    @staticmethod
+    def _counterfactual_suite_key(call: ToolCall) -> str:
+        return call.name + "\\0" + json.dumps(
+            call.arguments, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+
+    def _current_workspace_digest(self, call: ToolCall) -> str | None:
+        if self.workspace_digest_provider is None:
+            return None
         try:
-            observer(call, output)
-        except Exception as exc:
-            # Learning must not fail the user's actual tool operation. The
-            # failure is surfaced in the per-step telemetry and prediction
-            # remains fail-closed on subsequent cache misses.
-            self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
+            value = self.workspace_digest_provider(call)
+        except Exception:
+            return None
+        return value if isinstance(value, str) and value else None
+
+    def _observe_real_output(self, call: ToolCall, output: str) -> None:
+        """Feed real observations to online predictors and the opt-in fallback."""
+        self._predictor_observation_error = None
+        observed_output = self._normalized_observation(output)
+        observer = getattr(self.world_model, "observe", None)
+        if callable(observer):
+            try:
+                observer(call, observed_output)
+            except Exception as exc:
+                # Learning must not fail the user's actual tool operation.
+                self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
+        if self._counterfactual_synthesizer is not None:
+            digest = self._current_workspace_digest(call)
+            if digest is not None:
+                try:
+                    self._counterfactual_synthesizer.observe(
+                        self._counterfactual_suite_key(call), output, digest
+                    )
+                except Exception as exc:
+                    self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
 
     @staticmethod
     async def _cancel_tasks(tasks: Sequence[asyncio.Task[Any] | None]) -> None:
@@ -723,7 +780,7 @@ class SpeculativeAgentEngine:
         def matched_branch(
             candidates: list[_SpeculativeCandidate], real_output: str
         ) -> tuple[int | None, str]:
-            actual_observation = real_output
+            actual_observation = self._normalized_observation(real_output)
             actual_state: AbstractToolState | None = None
             if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
                 actual_state, actual_observation = self._abstract_observation(real_output)
@@ -734,6 +791,8 @@ class SpeculativeAgentEngine:
                         and actual_state is not None
                         and candidate.abstract_state.equivalent_to(actual_state)
                     )
+                if self.clean_pass_summary:
+                    return candidate.normalized_observation == actual_observation
                 return self.turn_controller.verify(
                     self.verifier,
                     candidate.raw_output,
@@ -949,15 +1008,31 @@ class SpeculativeAgentEngine:
             predictions = list(precomputed_predictions[:top_k])
         else:
             multi_predict = getattr(self.world_model, "predict_outcomes", None)
-            if top_k > 1 and callable(multi_predict):
-                predictions = await self._call_predictor(
-                    multi_predict(call, deepcopy(snapshot), top_k)
+            try:
+                if top_k > 1 and callable(multi_predict):
+                    predictions = await self._call_predictor(
+                        multi_predict(call, deepcopy(snapshot), top_k)
+                    )
+                else:
+                    output = await self._call_predictor(
+                        self.world_model(call, deepcopy(snapshot))
+                    )
+                    predictions = [OutcomePrediction(output, 1.0)]
+            except LookupError:
+                if self._counterfactual_synthesizer is None:
+                    raise
+                predictions = []
+        if not predictions and self._counterfactual_synthesizer is not None:
+            digest = self._current_workspace_digest(call)
+            if digest is not None:
+                synthesized = self._counterfactual_synthesizer.predict(
+                    self._counterfactual_suite_key(call), digest
                 )
-            else:
-                output = await self._call_predictor(
-                    self.world_model(call, deepcopy(snapshot))
+                predictions = self.turn_controller.counterfactual_predictions(
+                    synthesized,
+                    transition_confidence=float(self.counterfactual_transition_confidence),
+                    max_branches=top_k,
                 )
-                predictions = [OutcomePrediction(output, 1.0)]
         if not isinstance(predictions, (list, tuple)):
             raise TypeError("predict_outcomes must return a list or tuple")
         if len(predictions) > top_k:
@@ -977,7 +1052,7 @@ class SpeculativeAgentEngine:
             if total_probability > 1 + 1e-9:
                 raise ValueError("outcome probabilities must sum to at most one")
             abstract_state: AbstractToolState | None = None
-            normalized = prediction.output
+            normalized = self._normalized_observation(prediction.output)
             if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
                 abstract_state, normalized = self._abstract_observation(prediction.output)
             if normalized in seen_observations:
@@ -1014,10 +1089,10 @@ class SpeculativeAgentEngine:
         return state, state.to_observation()
 
     def _normalized_observation(self, output: str) -> str:
-        if VerificationMode(self.verification_mode) is not VerificationMode.ABSTRACT:
-            return output
-        _state, observation = self._abstract_observation(output)
-        return observation
+        if VerificationMode(self.verification_mode) is VerificationMode.ABSTRACT:
+            _state, observation = self._abstract_observation(output)
+            return observation
+        return self._observation_canonicalizer(output)
 
     @staticmethod
     def _tool_call(response: Mapping[str, Any]) -> ToolCall:
