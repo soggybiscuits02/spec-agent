@@ -1,7 +1,7 @@
 """Adapters for OpenAI-compatible asynchronous chat-completion clients.
 
 Works with the ``AsyncOpenAI`` client from ``openai`` and with compatible local
-vLLM servers. The provider remains optional; install ``spec-agent[openai]``.
+vLLM servers. The provider remains optional; install ``.[openai]`` from the source checkout.
 """
 
 from __future__ import annotations

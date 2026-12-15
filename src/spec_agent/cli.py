@@ -12,6 +12,7 @@ from collections.abc import Sequence
 
 from spec_agent.proxy import OpenAIChatCompletionsProxy
 from spec_agent.mcp import run_mcp_wrap
+from spec_agent.diagnostics import run_doctor
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -20,6 +21,13 @@ def _parser() -> argparse.ArgumentParser:
 
     serve = subparsers.add_parser("serve", help="run the loopback OpenAI/Anthropic HTTP proxy")
     _add_proxy_options(serve)
+
+    doctor = subparsers.add_parser(
+        "doctor", help="check local installation and workspace configuration without network access"
+    )
+    doctor.add_argument("--workspace", default=".", help="workspace to check (default: current directory)")
+    doctor.add_argument("--protocol", choices=("openai", "anthropic"), default="openai")
+    doctor.add_argument("--json", action="store_true", help="print machine-readable JSON diagnostics")
 
     mcp = subparsers.add_parser(
         "mcp-wrap", help="transparently relay an MCP stdio server and learn completed tool calls"
@@ -186,6 +194,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "doctor":
+            return run_doctor(args.workspace, args.protocol, json_output=args.json)
         if args.command == "serve":
             return asyncio.run(_serve(args))
         if args.command == "mcp-wrap":

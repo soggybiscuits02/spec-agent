@@ -1,6 +1,6 @@
 # Production roadmap: from prototype toward v5
 
-**Status:** engineering roadmap, not a release declaration. The repository remains `0.1.0` and a research prototype. A version number does not confer production readiness; each phase needs its own compatibility and deployment gate.
+**Status:** engineering roadmap, not a release declaration. The repository is at `0.4.0` and remains an experimental research prototype. A version number does not confer production readiness; each phase needs its own compatibility and deployment gate.
 
 ## Implemented in this increment (still experimental)
 
@@ -64,4 +64,4 @@ Preemptive cancellation can remove local waiting for a doomed continuation after
 
 ## Version policy
 
-Keep the package version at `0.1.0` until the public API and runtime semantics stabilize. Release `1.0.0` only after the v1 correctness gates and documented compatibility contract are satisfied. `5.0.0` should denote a service-level API with security, deployment, compatibility, and benchmark evidence—not merely the existence of an experimental tree predictor.
+Keep the package version at `0.4.0` until the public API and runtime semantics stabilize. Release `1.0.0` only after the v1 correctness gates and documented compatibility contract are satisfied. `5.0.0` should denote a service-level API with security, deployment, compatibility, and benchmark evidence—not merely the existence of an experimental tree predictor.

@@ -1,2 +1,2 @@
 # Runtime has no mandatory third-party dependencies.
-# Install optional extras with: pip install -e '.[test]' or pip install -e '.[openai]'
+# Install optional extras with: pip install -e '.[dev]' or pip install -e '.[openai]'
