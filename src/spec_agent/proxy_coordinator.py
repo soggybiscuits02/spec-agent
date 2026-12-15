@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import math
 import time
@@ -273,13 +274,17 @@ class TurnAheadProxyCoordinator:
             "arguments": call.arguments,
         })
 
-    def _context_key(self, headers: list[tuple[str, str]]) -> str | None:
+    async def _context_key(self, headers: list[tuple[str, str]]) -> str | None:
         value = self._header_value(headers, _WORKSPACE_DIGEST_HEADER)
         if value is None:
             fingerprint = self.proxy.workspace_fingerprint
             if fingerprint is None:
                 return self._session_context
-            digest = fingerprint(None)
+            async_get = getattr(fingerprint, "aget_digest", None)
+            if callable(async_get):
+                digest = await async_get(None)
+            else:
+                digest = await asyncio.to_thread(fingerprint, None)
             return "workspace:" + digest if digest is not None else None
         if not value or len(value) > 256 or not value.isascii():
             return None
@@ -403,7 +408,7 @@ class TurnAheadProxyCoordinator:
             or len(set(tool_call_ids)) != len(tool_call_ids)
         ):
             return
-        context = self._context_key(headers)
+        context = await self._context_key(headers)
         calls = tuple(ContextualToolCall(call.name, call.arguments, context) for call in raw_calls)
         prefix = adapter.assistant_prefix(request_body, observed.assistant_message)
         if prefix is None:
@@ -673,7 +678,9 @@ class TurnAheadProxyCoordinator:
             prediction = prediction_by_id.get(call_id)
             lower_bound = lower_bound_by_id.get(call_id)
             try:
-                self.model.observe(call, output)
+                result = await asyncio.to_thread(self.model.observe, call, output)
+                if inspect.isawaitable(result):
+                    await result
             except Exception:
                 pass
             if (

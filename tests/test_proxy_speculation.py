@@ -103,7 +103,7 @@ async def _learn_model(
     count: int = 3,
     output: str = TOOL_OUTPUT,
 ) -> None:
-    context = proxy.coordinator._context_key([
+    context = await proxy.coordinator._context_key([
         ("Authorization", "Bearer test-key"),
     ])
     call = ContextualToolCall("lookup", {"key": "x"}, context)

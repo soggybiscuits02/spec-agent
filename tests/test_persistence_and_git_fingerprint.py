@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import subprocess
+import time
+
+import pytest
 
 from spec_agent.core.bayesian import BayesianOutcomeModel, GitWorkspaceFingerprint
 from spec_agent.core.engine import ToolCall
@@ -83,6 +87,28 @@ def test_git_fingerprint_reuses_recent_digest_within_short_ttl(tmp_path, monkeyp
     assert fingerprint() == "digest"
     assert fingerprint() == "digest"
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_git_fingerprint_keeps_event_loop_responsive(tmp_path, monkeypatch):
+    fingerprint = GitWorkspaceFingerprint(tmp_path, ttl_seconds=0)
+
+    def slow_compute(_call=None):
+        time.sleep(0.08)
+        return "async-digest"
+
+    monkeypatch.setattr(fingerprint, "_compute", slow_compute)
+    started = time.perf_counter()
+
+    async def heartbeat():
+        await asyncio.sleep(0.005)
+        return time.perf_counter() - started
+
+    value, heartbeat_elapsed = await asyncio.gather(
+        fingerprint.aget_digest(), heartbeat()
+    )
+    assert value == "async-digest"
+    assert heartbeat_elapsed < 0.05
 
 
 def test_git_workspace_fingerprint_fails_closed_for_oversized_snapshot(tmp_path):

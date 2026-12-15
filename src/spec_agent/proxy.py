@@ -337,7 +337,7 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
             canonicalize=self.output_canonicalizer,
             persistence_path=self.bayesian_state_file,
             workspace_fingerprint=(
-                (lambda: self.workspace_fingerprint(None))
+                (lambda: self.workspace_fingerprint.cached_fingerprint)
                 if self.workspace_fingerprint is not None
                 else None
             ),

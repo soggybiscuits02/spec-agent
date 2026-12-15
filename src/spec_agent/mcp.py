@@ -84,11 +84,12 @@ async def run_mcp_wrap(
         raise ValueError("workspace must be an existing directory")
     workspace_fingerprint = GitWorkspaceFingerprint(root)
     resolved_state = workspace_bayesian_state_path(root, state_file)
-    model = BayesianOutcomeModel(
+    model = await asyncio.to_thread(
+        BayesianOutcomeModel,
         lambda call: call.context_key,
         canonicalize=canonicalize_pytest_output,
         persistence_path=resolved_state,
-        workspace_fingerprint=lambda: workspace_fingerprint(None),
+        workspace_fingerprint=lambda: workspace_fingerprint.cached_fingerprint,
     )
     pending_calls: OrderedDict[str, tuple[str, dict[str, Any], float] | None] = OrderedDict()
     metrics = {"tools_observed": 0, "observation_errors": 0, "tool_latency_ms_total": 0.0}
@@ -180,10 +181,12 @@ async def run_mcp_wrap(
                     outcome = _tool_result_text(message)
                     if outcome is not None:
                         try:
-                            digest = workspace_fingerprint(None)
+                            digest = await workspace_fingerprint.aget_digest(None)
                             if digest is not None:
                                 call = ContextualToolCall(name, arguments, f"workspace:{digest}")
-                                model.observe(call, canonicalize_pytest_output(outcome))
+                                await asyncio.to_thread(
+                                    model.observe, call, canonicalize_pytest_output(outcome)
+                                )
                                 metrics["tools_observed"] += 1
                                 metrics["tool_latency_ms_total"] += max(0.0, (now - started) * 1000)
                         except Exception:

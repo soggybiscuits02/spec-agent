@@ -7,6 +7,7 @@ context fingerprint; it abstains on a cold or unavailable context.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -128,6 +129,22 @@ class GitWorkspaceFingerprint:
         if result.returncode != 0 or len(result.stdout) > self.max_snapshot_bytes:
             return None
         return result.stdout
+
+    @property
+    def cached_fingerprint(self) -> str | None:
+        """Return the latest cached digest without performing Git I/O."""
+        with self._cache_lock:
+            if (
+                self._cached_fingerprint is not None
+                and self.ttl_seconds > 0
+                and time.monotonic() - self._cached_at >= self.ttl_seconds
+            ):
+                return None
+            return self._cached_fingerprint
+
+    async def aget_digest(self, _call: CallLike | None = None) -> str | None:
+        """Compute a workspace fingerprint without blocking an asyncio loop."""
+        return await asyncio.to_thread(self.__call__, _call)
 
     def __call__(self, _call: CallLike | None = None) -> str | None:
         if self.ttl_seconds > 0:
@@ -542,10 +559,11 @@ class BayesianOutcomeModel:
     async def predict_outcomes(
         self, call: CallLike, _history: list[dict[str, Any]], top_k: int = 1
     ) -> list[OutcomePrediction]:
-        return self.posterior_outcomes(call, top_k)
+        # _key() may refresh a Git workspace scope and read persisted state.
+        return await asyncio.to_thread(self.posterior_outcomes, call, top_k)
 
     async def __call__(self, call: CallLike, history: list[dict[str, Any]]) -> str:
-        outcomes = self.posterior_outcomes(call, top_k=1)
+        outcomes = await self.predict_outcomes(call, history, top_k=1)
         if not outcomes:
             raise LookupError("Bayesian outcome model has no safe prediction for this call")
         return outcomes[0].output
