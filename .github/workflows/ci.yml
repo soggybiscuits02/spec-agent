@@ -21,8 +21,12 @@ jobs:
             python-version: "3.11"
           - os: ubuntu-latest
             python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
           - os: windows-latest
             python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +51,8 @@ jobs:
           path: pytest-results.xml
           if-no-files-found: ignore
           retention-days: 7
+      - name: Build wheel and smoke-test clean installation
+        run: python scripts/smoke_wheel.py
       - name: Compile source, tests, benchmarks, examples, and scripts
         run: python -m compileall -q src benchmarks tests examples scripts
       - name: Check whitespace errors
