@@ -1,0 +1,211 @@
+{
+  "benchmark": "live-turn-ahead-proxy-openrouter",
+  "measured_at_utc": "2026-12-15T17:26:13.212268+00:00",
+  "source_revision": "bb3558a36ea6dcf8df6f6ddeb27d461886755e8c",
+  "working_tree_dirty_at_report_generation": false,
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python_version": "3.12.10",
+  "provider": "OpenRouter",
+  "endpoint": "https://openrouter.ai/api/v1",
+  "model": "upstage/solar-mini-4-5",
+  "protocol": "openai",
+  "steps": 8,
+  "mode": "both",
+  "harness_disclosures": [
+    "A temporary out-of-tree harness overrode the benchmark prompt to request the allowlisted command pytest -q on every tool turn.",
+    "In the harness only, the command key pytest -q was mapped to the deterministic subset tests/test_proxy_speculation.py; real pytest subprocesses ran.",
+    "On the final tool call of each mode, the harness added a temporary failing test to that pytest invocation, then removed it immediately; the failing test is not in the repository.",
+    "Latency ratios are unpaired descriptive observations from a single run, not causal or representative speedups.",
+    "token_overhead_ratio is null because provider usage for losing/cancelled speculative branches is not instrumented."
+  ],
+  "limitations": [
+    "The harness prompt/subset/failure-injection setup differs from the default benchmark prompt and full test suite.",
+    "There is one speculative miss sample and one small trial, so miss_tax_pct and tail behavior are not stable estimates.",
+    "The hit_only_step_speedup uses passthrough mean divided by verified-hit mean and is dominated by near-local prefetch-hit TTFT.",
+    "p50 is computed as median_ms(passthrough) / median_ms(speculative); for even sample counts median_ms is the upper middle sample, matching the runner implementation."
+  ],
+  "result": {
+    "endpoint": "https://openrouter.ai/api/v1",
+    "mode": "both",
+    "note": "Latency metrics are descriptive and unpaired; token overhead is null unless complete provider usage for losing branches is instrumented. No speedup claim is made.",
+    "proof_metrics": {
+      "hit_only_step_speedup": 368.9184257397079,
+      "hit_only_step_speedup_basis": "passthrough next-turn mean divided by verified-hit next-turn mean",
+      "hit_ttft_ms": 2.380500000072061,
+      "latency_basis": "unpaired descriptive means/medians from caller-visible next-turn TTFT samples; not paired or causal",
+      "miss_tax_pct": -36.6300085435298,
+      "step_speedup_mean": 3.11976878919984,
+      "step_speedup_p50": 1.6471094259479242,
+      "token_overhead_ratio": null,
+      "token_overhead_unavailable_reason": "the proxy does not expose complete provider usage for all speculative branches, including canceled/losing branches"
+    },
+    "protocol": "openai",
+    "proxy_diagnostics": {
+      "aborts": 1,
+      "calibration": {
+        "cantelli_bound_samples": 5,
+        "empirical_lower_bound_deficit": 0.0,
+        "empirical_selected_hit_rate": 0.8,
+        "fallback_abstain": false,
+        "mean_brier_score": 0.30501300255551955,
+        "mean_selected_lower_bound": 0.2951162683542582,
+        "mean_surprise_nats": 0.5119312769223014,
+        "persistence_error": null,
+        "samples": 7,
+        "wilson_hit_rate_lower_bound": 0.37552826411853885,
+        "zero_probability_outcomes": 0
+      },
+      "hits": 4,
+      "misses": 1,
+      "wasted_branch_budget": {
+        "consecutive_misses": 1,
+        "hits": 4,
+        "in_flight_branches": 0,
+        "lockout_reason": null,
+        "max_aborted_branches": 64,
+        "max_speculative_wall_clock_overshoot_ms": null,
+        "max_wasted_continuation_tokens": 32768,
+        "misses": 1,
+        "reserved_branches": 5,
+        "reserved_wasted_tokens": 1280,
+        "state": "active",
+        "wall_clock_overshoot_ms": 0.0,
+        "wasted_branches": 1
+      }
+    },
+    "results": {
+      "passthrough": {
+        "content_turns": 0,
+        "miss_next_turn_ttft": {
+          "count": 0,
+          "max_ms": null,
+          "mean_ms": null,
+          "median_ms": null,
+          "min_ms": null,
+          "samples_ms": []
+        },
+        "next_turn_client_ttft": {
+          "count": 8,
+          "max_ms": 1853.9517000026535,
+          "mean_ms": 878.2103124999594,
+          "median_ms": 682.0186000004469,
+          "min_ms": 431.1925000001793,
+          "samples_ms": [
+            682.0186000004469,
+            1531.1689999980445,
+            844.9626000001444,
+            626.6564999968978,
+            598.4324000019114,
+            457.2991999993974,
+            431.1925000001793,
+            1853.9517000026535
+          ]
+        },
+        "round_trip_latency": {
+          "count": 16,
+          "max_ms": 1891.2153000019316,
+          "mean_ms": 859.5345250000719,
+          "median_ms": 700.5358999995224,
+          "min_ms": 446.05260000025737,
+          "samples_ms": [
+            1438.489699998172,
+            728.3405999987735,
+            714.2784000025131,
+            1578.4348999986832,
+            595.4751999997825,
+            893.3426999974472,
+            611.0923000014736,
+            656.2043999983871,
+            1094.7706000006292,
+            624.593200001982,
+            633.5260000014387,
+            502.36729999960517,
+            643.8333000005514,
+            446.05260000025737,
+            700.5358999995224,
+            1891.2153000019316
+          ]
+        },
+        "tool_turns": 8,
+        "verified_hit_next_turn_ttft": {
+          "count": 0,
+          "max_ms": null,
+          "mean_ms": null,
+          "median_ms": null,
+          "min_ms": null,
+          "samples_ms": []
+        }
+      },
+      "speculative": {
+        "content_turns": 0,
+        "miss_next_turn_ttft": {
+          "count": 1,
+          "max_ms": 556.5218000010645,
+          "mean_ms": 556.5218000010645,
+          "median_ms": 556.5218000010645,
+          "min_ms": 556.5218000010645,
+          "samples_ms": [
+            556.5218000010645
+          ]
+        },
+        "next_turn_client_ttft": {
+          "count": 8,
+          "max_ms": 710.0054000002274,
+          "mean_ms": 281.4985249997335,
+          "median_ms": 414.06999999890104,
+          "min_ms": 2.296299997397,
+          "samples_ms": [
+            561.8689999973867,
+            414.06999999890104,
+            710.0054000002274,
+            2.296299997397,
+            2.3264000010385644,
+            2.321799998753704,
+            2.577500003098976,
+            556.5218000010645
+          ]
+        },
+        "round_trip_latency": {
+          "count": 16,
+          "max_ms": 917.0387999984086,
+          "mean_ms": 486.8754812498537,
+          "median_ms": 616.069100000459,
+          "min_ms": 2.483099997334648,
+          "samples_ms": [
+            420.0490999974136,
+            596.8925999986823,
+            686.5311000001384,
+            667.3351999997976,
+            616.069100000459,
+            711.1196000005293,
+            917.0387999984086,
+            2.483099997334648,
+            641.4217000019562,
+            2.5313000005553477,
+            612.920600000507,
+            2.4835000003804453,
+            625.972300000285,
+            2.8426000026229303,
+            699.151199998596,
+            585.1658999999927
+          ]
+        },
+        "tool_turns": 8,
+        "verified_hit_next_turn_ttft": {
+          "count": 4,
+          "max_ms": 2.577500003098976,
+          "mean_ms": 2.380500000072061,
+          "median_ms": 2.3264000010385644,
+          "min_ms": 2.296299997397,
+          "samples_ms": [
+            2.296299997397,
+            2.3264000010385644,
+            2.321799998753704,
+            2.577500003098976
+          ]
+        }
+      }
+    },
+    "steps": 8
+  }
+}
