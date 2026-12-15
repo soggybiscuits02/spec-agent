@@ -57,7 +57,7 @@ class Metrics:
     content_turns: int = 0
 
     def summary(self) -> dict[str, Any]:
-        def stats(values: list[float]) -> dict[str, float | int | None]:
+        def stats(values: list[float]) -> dict[str, Any]:
             ordered = sorted(values)
             return {
                 "count": len(ordered),
@@ -65,6 +65,7 @@ class Metrics:
                 "median_ms": ordered[len(ordered) // 2] if ordered else None,
                 "min_ms": ordered[0] if ordered else None,
                 "max_ms": ordered[-1] if ordered else None,
+                "samples_ms": list(values),
             }
         return {
             "round_trip_latency": stats(self.round_trip_ms),
@@ -74,6 +75,12 @@ class Metrics:
             "tool_turns": self.tool_turns,
             "content_turns": self.content_turns,
         }
+
+
+def _ratio(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator <= 0:
+        return None
+    return numerator / denominator
 
 
 def _proof_metrics(results: dict[str, Any]) -> dict[str, Any]:
@@ -87,7 +94,9 @@ def _proof_metrics(results: dict[str, Any]) -> dict[str, Any]:
     if "error" in passthrough or "error" in speculative:
         return {
             "hit_ttft_ms": None,
-            "step_speedup": None,
+            "step_speedup_p50": None,
+            "step_speedup_mean": None,
+            "hit_only_step_speedup": None,
             "miss_tax_pct": None,
             "token_overhead_ratio": None,
             "unavailable_reason": "both passthrough and speculative traces are required",
@@ -96,10 +105,11 @@ def _proof_metrics(results: dict[str, Any]) -> dict[str, Any]:
     base = passthrough.get("next_turn_client_ttft", {})
     spec = speculative.get("next_turn_client_ttft", {})
     base_mean = base.get("mean_ms")
+    base_median = base.get("median_ms")
     spec_mean = spec.get("mean_ms")
+    spec_median = spec.get("median_ms")
     hit_mean = speculative.get("verified_hit_next_turn_ttft", {}).get("mean_ms")
     miss_mean = speculative.get("miss_next_turn_ttft", {}).get("mean_ms")
-    speedup = (base_mean / spec_mean) if base_mean and spec_mean and spec_mean > 0 else None
     miss_tax = (
         ((miss_mean - base_mean) / base_mean) * 100
         if miss_mean is not None and base_mean is not None and base_mean > 0
@@ -107,10 +117,18 @@ def _proof_metrics(results: dict[str, Any]) -> dict[str, Any]:
     )
     return {
         "hit_ttft_ms": hit_mean,
-        "step_speedup": speedup,
+        "step_speedup_p50": _ratio(base_median, spec_median),
+        "step_speedup_mean": _ratio(base_mean, spec_mean),
+        "hit_only_step_speedup": _ratio(base_mean, hit_mean),
         "miss_tax_pct": miss_tax,
         "token_overhead_ratio": None,
-        "latency_basis": "unpaired means from caller-visible next-turn TTFT samples; descriptive only",
+        "latency_basis": (
+            "unpaired descriptive means/medians from caller-visible next-turn TTFT samples; "
+            "not paired or causal"
+        ),
+        "hit_only_step_speedup_basis": (
+            "passthrough next-turn mean divided by verified-hit next-turn mean"
+        ),
         "token_overhead_unavailable_reason": (
             "the proxy does not expose complete provider usage for all speculative branches, "
             "including canceled/losing branches"

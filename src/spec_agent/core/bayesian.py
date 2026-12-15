@@ -166,7 +166,12 @@ class GitWorkspaceFingerprint:
         head = self._git("rev-parse", "HEAD")
         diff = self._git("diff", "--no-ext-diff", "--binary", "HEAD", "--")
         untracked = self._git("ls-files", "--others", "--exclude-standard", "-z")
-        submodules = self._git("submodule", "status", "--recursive")
+        # Avoid spawning git-submodule (notably slow on Windows) when the
+        # repository has no submodule configuration at all.
+        if (self.root / ".gitmodules").is_file():
+            submodules = self._git("submodule", "status", "--recursive")
+        else:
+            submodules = b""
         if head is None or diff is None or untracked is None or submodules is None:
             return None
         if any(line and line[:1] != b" " for line in submodules.splitlines()):

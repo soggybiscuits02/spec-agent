@@ -76,6 +76,31 @@ def test_git_workspace_fingerprint_tracks_head_diff_and_untracked_contents(tmp_p
     assert second_untracked_digest and second_untracked_digest != first_untracked_digest
 
 
+def test_git_fingerprint_skips_submodule_probe_without_gitmodules(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "user.email", "test@example.invalid")
+    git(root, "config", "user.name", "Test")
+    tracked = root / "tracked.txt"
+    tracked.write_text("base")
+    git(root, "add", "tracked.txt")
+    git(root, "commit", "-qm", "init")
+
+    fingerprint = GitWorkspaceFingerprint(root, ttl_seconds=0)
+    calls: list[tuple[str, ...]] = []
+    original_git = fingerprint._git
+
+    def tracking_git(*args: str):
+        calls.append(args)
+        return original_git(*args)
+
+    monkeypatch.setattr(fingerprint, "_git", tracking_git)
+    digest = fingerprint()
+    assert isinstance(digest, str)
+    assert ("submodule", "status", "--recursive") not in calls
+
+
 def test_git_fingerprint_reuses_recent_digest_within_short_ttl(tmp_path, monkeypatch):
     fingerprint = GitWorkspaceFingerprint(tmp_path, ttl_seconds=1.0)
     calls = []
