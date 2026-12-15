@@ -6,7 +6,9 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
+from concurrent.futures import CancelledError
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -95,9 +97,33 @@ async def run_mcp_wrap(
     metrics = {"tools_observed": 0, "observation_errors": 0, "tool_latency_ms_total": 0.0}
 
     loop = asyncio.get_running_loop()
-    client_reader = asyncio.StreamReader(limit=max_message_bytes + 1)
-    client_protocol = asyncio.StreamReaderProtocol(client_reader)
-    client_transport, _ = await loop.connect_read_pipe(lambda: client_protocol, sys.stdin.buffer)
+    client_reader: asyncio.StreamReader | None = None
+    client_transport: asyncio.BaseTransport | None = None
+    windows_input: asyncio.Queue[bytes] | None = None
+    if os.name == "nt":
+        # ProactorEventLoop does not provide reliable connect_read_pipe support
+        # for the parent process's stdin. A daemon reader thread keeps the
+        # relay async without blocking the loop or delaying interpreter exit.
+        windows_input = asyncio.Queue(maxsize=1)
+
+        def pump_stdin() -> None:
+            while True:
+                try:
+                    line = sys.stdin.buffer.readline(max_message_bytes + 1)
+                except (OSError, ValueError):
+                    line = b""
+                try:
+                    asyncio.run_coroutine_threadsafe(windows_input.put(line), loop).result()
+                except (CancelledError, RuntimeError):
+                    return
+                if not line:
+                    return
+
+        threading.Thread(target=pump_stdin, name="mcp-stdin-reader", daemon=True).start()
+    else:
+        client_reader = asyncio.StreamReader(limit=max_message_bytes + 1)
+        client_protocol = asyncio.StreamReaderProtocol(client_reader)
+        client_transport, _ = await loop.connect_read_pipe(lambda: client_protocol, sys.stdin.buffer)
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -121,7 +147,11 @@ async def run_mcp_wrap(
     async def client_to_server() -> None:
         while True:
             try:
-                line = await client_reader.readline()
+                if windows_input is not None:
+                    line = await windows_input.get()
+                else:
+                    assert client_reader is not None
+                    line = await client_reader.readline()
             except (ValueError, asyncio.LimitOverrunError) as exc:
                 raise ValueError("MCP client message exceeded max-message-bytes") from exc
             if not line:
@@ -223,7 +253,8 @@ async def run_mcp_wrap(
             if not task.done():
                 task.cancel()
         await asyncio.gather(sender, receiver, return_exceptions=True)
-        client_transport.close()
+        if client_transport is not None:
+            client_transport.close()
         if process.returncode is None:
             process.terminate()
             try:

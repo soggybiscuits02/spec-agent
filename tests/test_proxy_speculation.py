@@ -272,8 +272,13 @@ async def test_mismatched_tool_output_aborts_candidate_and_uses_real_upstream():
                 return
             await _write_response(writer, TOOL_SSE)
         except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
 
     server = await asyncio.start_server(upstream, "127.0.0.1", 0)
     upstream_port = server.sockets[0].getsockname()[1]

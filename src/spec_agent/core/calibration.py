@@ -9,11 +9,11 @@ import stat
 import tempfile
 import threading
 from collections import defaultdict, deque
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Sequence
 
+from .portable_lock import fsync_parent_directory, interprocess_lock, set_private_file_mode
 from .prediction import OutcomePrediction
 
 
@@ -156,28 +156,10 @@ class CalibrationAuditor:
         if empirical_wilson_lcb + self.fallback_margin < mean_predicted_lcb:
             self._abstain.add(key)
 
-    @contextmanager
-    def _state_lock(self) -> Iterator[None]:
+    def _state_lock(self):
         assert self.persistence_path is not None
-        path = self.persistence_path
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = path.with_suffix(path.suffix + ".lock")
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(descriptor, 0o600)
-        try:
-            try:
-                import fcntl
-            except ImportError:
-                with self._thread_lock:
-                    yield
-            else:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
+        lock_path = self.persistence_path.with_suffix(self.persistence_path.suffix + ".lock")
+        return interprocess_lock(lock_path)
 
     def _refresh_workspace_context(self, *, force: bool = False) -> None:
         if self.persistence_path is None or self.workspace_fingerprint is None:
@@ -210,7 +192,7 @@ class CalibrationAuditor:
         if not path.exists():
             return records, abstain
         metadata = path.stat()
-        if stat.S_IMODE(metadata.st_mode) & 0o077:
+        if os.name != "nt" and stat.S_IMODE(metadata.st_mode) & 0o077:
             raise PermissionError("calibration state file must be private")
         if metadata.st_size > self.max_state_bytes:
             raise ValueError("calibration state file exceeds max_state_bytes")
@@ -321,17 +303,13 @@ class CalibrationAuditor:
                     prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
                 )
                 try:
-                    os.fchmod(descriptor, 0o600)
+                    set_private_file_mode(descriptor)
                     with os.fdopen(descriptor, "wb") as destination:
                         destination.write(payload)
                         destination.flush()
                         os.fsync(destination.fileno())
                     os.replace(temporary_name, path)
-                    directory_fd = os.open(path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    fsync_parent_directory(path.parent)
                 finally:
                     if os.path.exists(temporary_name):
                         os.unlink(temporary_name)

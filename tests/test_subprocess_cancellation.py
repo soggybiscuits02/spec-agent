@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 
@@ -11,7 +10,6 @@ from spec_agent.core.engine import ToolCall
 from spec_agent.tools.subprocess import SubprocessTool
 
 
-@pytest.mark.skipif(os.name != "posix", reason="process-group teardown test requires POSIX")
 def test_uncollected_return_code_is_not_reported_as_success(tmp_path: Path, monkeypatch):
     async def run() -> None:
         class UncollectedProcess:
@@ -43,12 +41,14 @@ def test_cancelling_subprocess_tool_kills_child_process_group(tmp_path: Path):
     async def run() -> None:
         spawned = tmp_path / "spawned.pid"
         delayed_marker = tmp_path / "child-survived"
+        child_script = (
+            "import pathlib,sys,time; time.sleep(0.5); "
+            "pathlib.Path(sys.argv[1]).write_text('late')"
+        )
         script = (
             "import pathlib, subprocess, sys, time; "
-            "subprocess.Popen([sys.executable, '-c', "
-            "'import pathlib,sys,time; time.sleep(0.5); pathlib.Path(sys.argv[1]).write_text(\"late\")', "
-            f"'{delayed_marker}']); "
-            f"pathlib.Path('{spawned}').write_text('started'); "
+            f"subprocess.Popen([sys.executable, '-c', {child_script!r}, {str(delayed_marker)!r}]); "
+            f"pathlib.Path({str(spawned)!r}).write_text('started'); "
             "time.sleep(10)"
         )
         tool = SubprocessTool(
