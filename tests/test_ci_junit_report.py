@@ -17,7 +17,7 @@ def test_ci_junit_report_emits_failure_annotation(tmp_path):
         [sys.executable, str(script), str(report)], text=True, capture_output=True,
         check=False,
     )
-    assert result.returncode == 1
+    assert result.returncode == 0
     assert "sample::test_bad" in result.stdout
     assert "expected true" in result.stdout
 

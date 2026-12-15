@@ -39,6 +39,14 @@ jobs:
       - name: Summarize pytest failures
         if: failure()
         run: python scripts/report_pytest_junit.py pytest-results.xml
+      - name: Upload pytest report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: pytest-results.xml
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Compile source, tests, benchmarks, examples, and scripts
         run: python -m compileall -q src benchmarks tests examples scripts
       - name: Check whitespace errors

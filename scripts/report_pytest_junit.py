@@ -31,7 +31,9 @@ def main(path: str) -> int:
         for failure in failures:
             print(f"::error title=pytest failure::{_escape(failure)}")
         print(f"::error title=pytest summary::{len(failures)} failing/error cases among {count} reported")
-        return 1
+        # The pytest step already carries the failing exit status; this helper
+        # only enriches the run with annotations and must not mask later steps.
+        return 0
     print(f"::notice title=pytest summary::{count} testcase records; no JUnit failures recorded")
     return 0
 
