@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import math
 import time
@@ -546,7 +547,7 @@ class SpeculativeAgentEngine:
                 # The safe preflight already performed this exact tool call.
                 # Reuse its result even if the gate abstains; never execute it twice.
                 tool_output, tool_latency_ms = await early_real_task
-                self._observe_real_output(call, tool_output)
+                await self._observe_real_output(call, tool_output)
                 updated = self._with_tool_result(
                     snapshot, call, self._normalized_observation(tool_output)
                 )
@@ -663,28 +664,42 @@ class SpeculativeAgentEngine:
             call.arguments, sort_keys=True, separators=(",", ":"), allow_nan=False
         )
 
-    def _current_workspace_digest(self, call: ToolCall) -> str | None:
-        if self.workspace_digest_provider is None:
+    async def _current_workspace_digest(self, call: ToolCall) -> str | None:
+        provider = self.workspace_digest_provider
+        if provider is None:
             return None
         try:
-            value = self.workspace_digest_provider(call)
+            async_provider = getattr(provider, "aget_digest", None)
+            if callable(async_provider):
+                value = await async_provider(call)
+            elif inspect.iscoroutinefunction(provider):
+                value = await provider(call)
+            else:
+                value = await asyncio.to_thread(provider, call)
+                if inspect.isawaitable(value):
+                    value = await value
         except Exception:
             return None
         return value if isinstance(value, str) and value else None
 
-    def _observe_real_output(self, call: ToolCall, output: str) -> None:
+    async def _observe_real_output(self, call: ToolCall, output: str) -> None:
         """Feed real observations to online predictors and the opt-in fallback."""
         self._predictor_observation_error = None
         observed_output = self._normalized_observation(output)
         observer = getattr(self.world_model, "observe", None)
         if callable(observer):
             try:
-                observer(call, observed_output)
+                if inspect.iscoroutinefunction(observer):
+                    await observer(call, observed_output)
+                else:
+                    result = await asyncio.to_thread(observer, call, observed_output)
+                    if inspect.isawaitable(result):
+                        await result
             except Exception as exc:
                 # Learning must not fail the user's actual tool operation.
                 self._predictor_observation_error = f"{type(exc).__name__}: {exc}"
         if self._counterfactual_synthesizer is not None:
-            digest = self._current_workspace_digest(call)
+            digest = await self._current_workspace_digest(call)
             if digest is not None:
                 try:
                     self._counterfactual_synthesizer.observe(
@@ -718,7 +733,7 @@ class SpeculativeAgentEngine:
         real_output = await tool_executor(call)
         if not isinstance(real_output, str):
             raise TypeError("tool executor must return a string")
-        self._observe_real_output(call, real_output)
+        await self._observe_real_output(call, real_output)
         tool_latency_ms = (time.perf_counter() - tool_started) * 1000
         updated = self._with_tool_result(snapshot, call, self._normalized_observation(real_output))
         thought = await self._call_target(updated)
@@ -870,7 +885,7 @@ class SpeculativeAgentEngine:
             # candidate continuation.
             if real_task.done():
                 real_output, tool_latency_ms = real_task.result()
-                self._observe_real_output(call, real_output)
+                await self._observe_real_output(call, real_output)
                 branch_index, actual_observation = matched_branch(candidates, real_output)
                 audit_outcome(candidates, actual_observation, branch_index)
                 if branch_index is None:
@@ -924,7 +939,7 @@ class SpeculativeAgentEngine:
                     await cancel_and_drain(list(continuation_tasks.values()))
                     raise real_task.exception()  # type: ignore[misc]
             real_output, tool_latency_ms = await real_task
-            self._observe_real_output(call, real_output)
+            await self._observe_real_output(call, real_output)
             branch_index, actual_observation = matched_branch(candidates, real_output)
             audit_outcome(candidates, actual_observation, branch_index)
             if branch_index is None:
@@ -1023,7 +1038,7 @@ class SpeculativeAgentEngine:
                     raise
                 predictions = []
         if not predictions and self._counterfactual_synthesizer is not None:
-            digest = self._current_workspace_digest(call)
+            digest = await self._current_workspace_digest(call)
             if digest is not None:
                 synthesized = self._counterfactual_synthesizer.predict(
                     self._counterfactual_suite_key(call), digest

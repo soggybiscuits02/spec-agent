@@ -99,7 +99,7 @@ async def _post(port: int, path: str, body: dict[str, object]) -> tuple[bytes, b
 
 
 async def _prelearn(proxy: OpenAIChatCompletionsProxy, output: str, count: int = 3) -> None:
-    context = proxy.coordinator._context_key([("Authorization", AUTH)])
+    context = await proxy.coordinator._context_key([("Authorization", AUTH)])
     call = ContextualToolCall("lookup", {"key": "x"}, context)
     for _ in range(count):
         proxy.coordinator.model.observe(call, output)

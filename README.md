@@ -89,7 +89,7 @@ proxy = OpenAIChatCompletionsProxy(
 )
 ```
 
-The counterfactual path requires both flags and a caller-supplied workspace digest. It is disabled by default. Unknown lines, warnings, captured output, skips, nonzero exit status, stderr, or unsupported summaries remain unprojected and follow the ordinary miss/fallback path. The confidence is an explicit operator-supplied transition estimate—not a learned or calibrated probability. The local HTTP/SSE mechanism trace and its limits are documented in [benchmarking](docs/BENCHMARKING.md).
+The counterfactual path requires both flags and a caller-supplied workspace digest. It is disabled by default. It assumes the test count is unchanged across the edit (`N_total = passed + failed`); adding or removing tests yields a predicted count mismatch and therefore a safe miss/fallback, not a newly inferred suite size. Unknown lines, warnings, captured output, skips, nonzero exit status, stderr, or unsupported summaries remain unprojected and follow the ordinary miss/fallback path. The confidence is an explicit operator-supplied transition estimate—not a learned or calibrated probability. The local HTTP/SSE mechanism trace and its limits are documented in [benchmarking](docs/BENCHMARKING.md).
 
 ## Boundaries and safety
 

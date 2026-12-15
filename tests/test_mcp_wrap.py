@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -69,7 +70,8 @@ for line in sys.stdin.buffer:
         "http://127.0.0.1:12345/v1", workspace_root=str(workspace),
         bayesian_state_file=str(state_file),
     )
-    proxy_call = ContextualToolCall("read_file", {"path": "README.txt"}, proxy.coordinator._context_key([]))
+    proxy_context = asyncio.run(proxy.coordinator._context_key([]))
+    proxy_call = ContextualToolCall("read_file", {"path": "README.txt"}, proxy_context)
     assert proxy.coordinator.model.posterior_outcomes(proxy_call, 1)[0].output == "readme content"
 
 

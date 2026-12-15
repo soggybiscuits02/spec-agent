@@ -11,6 +11,7 @@ jobs:
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +27,7 @@ jobs:
       - name: Install package and test dependencies
         run: python -m pip install -e '.[test]'
       - name: Run test suite
-        run: python -m pytest -q
+        run: python -m pytest -vv -o faulthandler_timeout=20
       - name: Compile source, tests, benchmarks, and examples
         run: python -m compileall -q src benchmarks tests examples
       - name: Check whitespace errors

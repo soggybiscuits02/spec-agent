@@ -23,4 +23,4 @@ __all__ = [
     "VerificationGate",
     "WorkspaceFingerprint",
 ]
-__version__ = "0.1.0"
+__version__ = "0.4.0"
