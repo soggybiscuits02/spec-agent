@@ -8,6 +8,8 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
+**Put this in an existing harness:** paste [`SETUP_PROMPT.md`](SETUP_PROMPT.md) into Claude, Cursor, Aider, or any coding agent. Scenario-by-scenario instructions (wrap, serve, MCP, LangGraph, IDEs, STOP cases): [`setup.md`](setup.md).
+
 ```text
 real tool call ───────────────► actual observation ────────┐
       │                                                    │
@@ -85,7 +87,7 @@ The mock continuation deliberately waits 300 ms. These measurements demonstrate 
 
 ## Integration hooks
 
-Use the hook that matches the agent's actual transport. These adapters are opt-in and do not grant tools or change the agent's approval policy.
+Use the hook that matches the agent's actual transport. These adapters are opt-in and do not grant tools or change the agent's approval policy. For a coding agent, paste [`SETUP_PROMPT.md`](SETUP_PROMPT.md) and follow [`setup.md`](setup.md) — including the STOP cases. Do not invent a new protocol adapter.
 
 ### HTTP model-call hook
 
