@@ -9,4 +9,6 @@ cd paper
 pdflatex main.tex
 ```
 
-Before circulation or submission, add a verified related-work bibliography, expand the live-model evaluation into a paired and representative study, include task-quality measurements and complete token/cost accounting, and review the ASV abstraction assumptions for each task. The existing one-run OpenRouter report is explicitly preliminary.
+Theorems that distinguish continuation STE from speculative decoding and from SWAN/SPORK call-prefetch, including JSON/prefix lossiness, are in [`docs/THEORY.md`](../docs/THEORY.md). Cite Song et al. 2026 (arXiv:2612.00940) before claiming literature position.
+
+Before circulation or submission, expand the live-model evaluation into a paired and representative study, include task-quality measurements and complete token/cost accounting, and review the ASV abstraction assumptions for each task. The existing one-run OpenRouter report is explicitly preliminary.
