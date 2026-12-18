@@ -2,7 +2,7 @@
 
 **Predict the next observation, start the model continuation early, and keep it only when the real tool result verifies.** STE applies speculative execution at an agent's tool boundary: only the caller runs tools; the runtime verifies before reusing a candidate and falls back to the actual observation on a miss.
 
-> **Status: experimental v0.4.0.** Local tests and mock demos are not production certification. Provider cancellation/accounting, compatibility with specific agent clients, live-model quality, and end-to-end performance have not been established. Do not expose the proxy as an internet-facing service.
+> **Status: experimental v0.4.0.** A single small live-model trace is reported below, but it is not production certification or representative performance evidence. Provider cancellation/accounting, compatibility with specific agent clients, live-model quality, and general end-to-end performance remain unestablished. Do not expose the proxy as an internet-facing service.
 
 [![CI](https://github.com/soggybiscuits02/spec-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/soggybiscuits02/spec-agent/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
@@ -19,6 +19,12 @@ real tool call ───────────────► actual observati
                                        │              │
                                serve candidate   cancel + correct
 ```
+
+## One live-model trace
+
+> **One OpenRouter run** (`upstage/solar-mini-4-5`, 8 steps, real pytest subprocesses): passthrough next-turn TTFT upper-middle sample **682 ms** → speculative **414 ms** (**1.65×** by this report's upper-middle convention). Verified hits averaged **2.38 ms**; the single speculative miss was **557 ms**. **Unpaired, one small run; cancelled/losing-branch token cost is unknown.** This is descriptive, not a causal or representative speedup claim.
+
+The harness used a temporary prompt override and mapped its `pytest -q` command to `tests/test_proxy_speculation.py`; on each mode's final tool call it injected a temporary failing test, then removed it. The recorded run therefore demonstrates behavior for that specific workload, not a general agent distribution. The report's “p50” uses the upper-middle ordered sample (not the average of the two middle samples); ratios are computed using that convention. Passthrough and speculative means were 878 ms and 281 ms, respectively, but those are also unpaired and strongly affected by the four already-ready hits. The raw samples, harness disclosures, and full report are [here](benchmarks/results/live_proxy_openrouter_2026-12-15.md) ([JSON](benchmarks/results/live_proxy_openrouter_2026-12-15.json)). Provider usage for canceled/losing branches was unavailable, so token overhead remains unknown.
 
 ## Install for development
 
