@@ -9,20 +9,48 @@ Protocol adapters remain responsible for parsing and committing histories.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from .synthesizer import SummaryCandidates
 
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .prediction import OutcomePrediction
-from .verifier import VerificationGate, VerificationMode
+from .verifier import AbstractStateExtractor, VerificationGate, VerificationMode
 
 T = TypeVar("T")
 
 
+class ObservationVerifier(Protocol):
+    """Callable policy interface shared by engine and proxy integrations."""
+
+    def verify(
+        self,
+        predicted: str,
+        actual: str,
+        mode: str | VerificationMode = VerificationMode.EXACT,
+        *,
+        semantic_verifier: Callable[[str, str], bool] | None = None,
+        abstract_state_extractor: AbstractStateExtractor | None = None,
+    ) -> bool: ...
+
+
 class TurnSpeculationController:
-    """Centralize policy operations shared by proxy and engine turns."""
+    """Shared verification policy seam with adapter-specific lifecycle hooks.
+
+    Pass the same controller instance to ``SpeculativeAgentEngine`` and
+    ``OpenAIChatCompletionsProxy`` to make both use one verifier strategy.
+    The adapters retain their different IO, tool-execution, and commit rules.
+    Custom verifier instances must be safe for concurrent invocation when used
+    by the asynchronous proxy.
+    """
+
+    def __init__(self, verifier: ObservationVerifier | None = None) -> None:
+        self.verifier: ObservationVerifier = (
+            verifier if verifier is not None else VerificationGate()
+        )
+        if not callable(getattr(self.verifier, "verify", None)):
+            raise TypeError("verifier must provide a callable verify method")
 
     def evaluate(self, gate: AdaptiveSpeculationGate, tool_name: str) -> GateDecision:
         return gate.evaluate(tool_name)
@@ -38,13 +66,16 @@ class TurnSpeculationController:
 
     def verify(
         self,
-        verifier: VerificationGate,
         predicted: str,
         actual: str,
-        mode: str | VerificationMode,
+        mode: str | VerificationMode = VerificationMode.EXACT,
         **kwargs,
     ) -> bool:
-        return verifier.verify(predicted, actual, mode=mode, **kwargs)
+        """Apply the configured verifier; malformed/custom failures abstain."""
+        try:
+            return self.verifier.verify(predicted, actual, mode=mode, **kwargs) is True
+        except Exception:
+            return False
 
     @staticmethod
     def first_match(
@@ -83,10 +114,21 @@ class TurnSpeculationController:
             )
         return predictions
 
-    @staticmethod
-    def canonical_match(predicted: str, actual: str, canonicalize: Callable[[str], str]) -> bool:
-        """Compare normalized observations using the caller's explicit policy."""
+    def canonical_match(
+        self,
+        predicted: str,
+        actual: str,
+        canonicalize: Callable[[str], str],
+        *,
+        mode: str | VerificationMode = VerificationMode.EXACT,
+        **kwargs,
+    ) -> bool:
+        """Normalize both observations, then apply the shared verifier policy."""
         try:
-            return canonicalize(predicted) == canonicalize(actual)
+            normalized_predicted = canonicalize(predicted)
+            normalized_actual = canonicalize(actual)
+            if not isinstance(normalized_predicted, str) or not isinstance(normalized_actual, str):
+                return False
         except Exception:
             return False
+        return self.verify(normalized_predicted, normalized_actual, mode=mode, **kwargs)

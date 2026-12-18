@@ -24,7 +24,19 @@ real tool call ───────────────► actual observati
 
 > **One OpenRouter run** (`upstage/solar-mini-4-5`, 8 steps, real pytest subprocesses): passthrough next-turn TTFT upper-middle sample **682 ms** → speculative **414 ms** (**1.65×** by this report's upper-middle convention). Verified hits averaged **2.38 ms**; the single speculative miss was **557 ms**. **Unpaired, one small run; cancelled/losing-branch token cost is unknown.** This is descriptive, not a causal or representative speedup claim.
 
-The harness used a temporary prompt override and mapped its `pytest -q` command to `tests/test_proxy_speculation.py`; on each mode's final tool call it injected a temporary failing test, then removed it. The recorded run therefore demonstrates behavior for that specific workload, not a general agent distribution. The report's “p50” uses the upper-middle ordered sample (not the average of the two middle samples); ratios are computed using that convention. Passthrough and speculative means were 878 ms and 281 ms, respectively, but those are also unpaired and strongly affected by the four already-ready hits. The raw samples, harness disclosures, and full report are [here](benchmarks/results/live_proxy_openrouter_2026-12-15.md) ([JSON](benchmarks/results/live_proxy_openrouter_2026-12-15.json)). Provider usage for canceled/losing branches was unavailable, so token overhead remains unknown.
+This trace required a temporary prompt override and a narrowed pytest target (`tests/test_proxy_speculation.py`), plus a one-off injected failing test; it is not a run of the default prompt against the full repository test suite. The harness's full disclosure and raw samples are [here](benchmarks/results/live_proxy_openrouter_2026-12-15.md) ([JSON](benchmarks/results/live_proxy_openrouter_2026-12-15.json)). The report's “p50” uses the upper-middle ordered sample (not the average of the two middle samples); ratios use that convention. Passthrough and speculative means were 878 ms and 281 ms, also unpaired and strongly affected by four already-ready hits. Provider usage for canceled/losing branches was unavailable, so token overhead remains unknown.
+
+To run the checked-in live comparison against an endpoint you are authorized to use (it may incur inference charges), install the development extra and set the provider key through your secret manager or shell environment:
+
+```bash
+export OPENAI_API_KEY="<from-your-secret-manager>"
+python benchmarks/benchmark_proxy_live.py \
+  --endpoint https://openrouter.ai/api/v1 \
+  --model upstage/solar-mini-4-5 \
+  --steps 8 --mode both
+```
+
+That command runs the checked-in harness and is **not** an exact reproduction of the temporary modified workload reported above.
 
 ## Install for development
 
@@ -115,7 +127,25 @@ The persistent Bayesian state contains tool names, arguments, and observed resul
 
 ### In-process engine
 
-For custom Python agents, install the package and integrate `SpeculativeAgentEngine` at the tool/observation boundary. Supply your real target model, observation predictor, tool executor, and verifier explicitly. Only the caller executes tools; opt in to early dispatch only for tools your executor can safely run before full request validation. See [architecture](docs/ARCHITECTURE.md) and the public examples/tests before connecting a production agent.
+For custom Python agents, integrate `SpeculativeAgentEngine` at the tool/observation boundary. Supply your target model, observation predictor, tool executor, and verifier explicitly. Only the caller executes tools; opt in to early dispatch only for tools your executor can safely run before full request validation. See [architecture](docs/ARCHITECTURE.md) and the public examples/tests before connecting a production agent.
+
+A single Python controller can provide one verifier implementation to both in-process stacks:
+
+```python
+from spec_agent import SpeculativeAgentEngine, TurnSpeculationController
+from spec_agent.proxy import OpenAIChatCompletionsProxy
+
+controller = TurnSpeculationController(verifier=my_verifier)
+engine = SpeculativeAgentEngine(target, predictor, turn_controller=controller)
+proxy = OpenAIChatCompletionsProxy(
+    upstream_base_url,
+    turn_controller=controller,
+)
+```
+
+`my_verifier` implements `verify(predicted, actual, mode=..., **kwargs) -> bool`; exceptions and non-`True` results fail closed. Because the proxy also checks request envelopes, history prefixes, call IDs, and canonicalized target inputs, a custom verifier cannot relax those protocol-integrity checks. The controller must be safe for concurrent calls if used by a running proxy. **This does not merge the products:** CLI `wrap` remains a transparent HTTP adapter and does not invoke `SpeculativeAgentEngine`; the engine executes its caller-supplied tool executor, while the proxy only observes the client's tool loop.
+
+Native OpenAI function schemas are currently an in-process engine adapter feature, not something `wrap` adds to client requests. For that path, configure `OpenAICompatibleTarget(client, model, tools=schemas)`; the caller still owns tool authorization and execution.
 
 ### Copyable LLM-assisted setup prompt
 
@@ -123,7 +153,7 @@ Paste this into the coding assistant that can inspect your repository, then revi
 
 > Inspect this repository and identify the actual agent framework, model API protocol, MCP configuration, tool-execution path, and test commands. Propose the smallest reversible integration with `spec-agent` using only documented surfaces: `spec-agent wrap` for a client that honors its documented base-URL environment variable, `spec-agent mcp-wrap` for an existing MCP stdio server, or the in-process `SpeculativeAgentEngine` API for a custom Python agent. First return a plan naming exact files, commands, and versions; do not edit yet. Keep the existing model/tool approvals, authentication, and execution behavior unchanged. Never put API keys in code, config committed to Git, prompts, or logs. Keep persistent tool-observation state outside the repository and call out its contents/retention implications. Do not claim compatibility, speedup, quality improvement, or provider-side cancellation without a test against the exact client/provider/version. Include a local mock-based end-to-end test and a rollback plan. If this repository's client does not use one of the supported surfaces, stop and explain the missing adapter rather than guessing.
 
-`serve` and `wrap` are transparent HTTP proxies; they do not invoke tools or call `SpeculativeAgentEngine`. The engine and proxy share `TurnSpeculationController` for gate, width-selection, and verification primitives, while protocol parsing, I/O, and commit lifecycles remain distinct. The caller remains responsible for tool execution. Single-tool prefetch can select up to `--max-prefetch-branches` candidates (1–16; default 1), bounded by concurrency, token, response-buffer, and episode limits. Multi-tool parallel speculation remains at one joint candidate. Candidate reuse requires matching protocol, request envelope, credential scope, preceding history, call IDs, and canonical tool results. Local cancellation is not proof that a remote provider stopped inference or billing.
+`serve` and `wrap` are transparent HTTP proxies; they do not invoke tools or call `SpeculativeAgentEngine`. The engine and proxy retain distinct protocol parsing, I/O, and commit lifecycles; only in-process users can explicitly share a `TurnSpeculationController` verifier instance across both APIs. The caller remains responsible for tool execution. Single-tool prefetch can select up to `--max-prefetch-branches` candidates (1–16; default 1), bounded by concurrency, token, response-buffer, and episode limits. Multi-tool parallel speculation remains at one joint candidate. Candidate reuse requires matching protocol, request envelope, credential scope, preceding history, call IDs, and canonical tool results. Local cancellation is not proof that a remote provider stopped inference or billing.
 
 The standalone engine can use native OpenAI function schemas through `OpenAICompatibleTarget(..., tools=schemas)`. The default adapter mode retains the repository's compact `agent_tool` wrapper. `OpenAICompatibleWorldModel` sends only the tool name, arguments, and an optional caller-provided workspace digest—not the full conversation history. Engine model calls time out by default after 30 seconds and predictor calls after 5 seconds; pass `None` to disable either deadline. `IsolatedToolRunner(read_only_tools=(...))` executes declared read-only commands against the source tree without copying it and checks a Git-visible integrity digest before/after; mutating tools retain disposable copies by default. Install `pip install -e '.[openai]'` for the optional OpenAI-compatible SDK.
 
