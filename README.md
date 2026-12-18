@@ -153,16 +153,11 @@ Native OpenAI function schemas are currently an in-process engine adapter featur
 
 Paste this into the coding assistant that can inspect your repository, then review its proposed changes before applying them:
 
-> Inspect this repository and identify the actual agent framework, model API protocol, MCP configuration, tool-execution path, and test commands. Propose the smallest reversible integration with `spec-agent` using only documented surfaces: `spec-agent wrap` for a client that honors its documented base-URL environment variable, `spec-agent mcp-wrap` for an existing MCP stdio server, or the in-process `SpeculativeAgentEngine` API for a custom Python agent. First return a plan naming exact files, commands, and versions; do not edit yet. Keep the existing model/tool approvals, authentication, and execution behavior unchanged. Never put API keys in code, config committed to Git, prompts, or logs. Keep persistent tool-observation state outside the repository and call out its contents/retention implications. Do not claim compatibility, speedup, quality improvement, or provider-side cancellation without a test against the exact client/provider/version. Include a local mock-based end-to-end test and a rollback plan. If this repository's client does not use one of the supported surfaces, stop and explain the missing adapter rather than guessing.
-
-Integrate spec-agent (Speculative Tool Execution) into this repository.
-
+> Integrate spec-agent (Speculative Tool Execution) into this repository.
 Read the canonical instructions before you plan or edit:
 https://github.com/soggybiscuits02/spec-agent/blob/main/setup.md
-
 If you cannot fetch that URL, stop and ask me to paste setup.md. Do not guess.
 Inspect this repository and identify the actual agent framework, model API protocol, MCP configuration, tool-execution path, and test commands. Propose the smallest reversible integration with `spec-agent` using only documented surfaces: `spec-agent wrap` for a client that honors its documented base-URL environment variable, `spec-agent mcp-wrap` for an existing MCP stdio server, or the in-process `SpeculativeAgentEngine` API for a custom Python agent. First return a plan naming exact files, commands, and versions; do not edit yet. Keep the existing model/tool approvals, authentication, and execution behavior unchanged. Never put API keys in code, config committed to Git, prompts, or logs. Keep persistent tool-observation state outside the repository and call out its contents/retention implications. Do not claim compatibility, speedup, quality improvement, or provider-side cancellation without a test against the exact client/provider/version. Include a local mock-based end-to-end test and a rollback plan. If this repository's client does not use one of the supported surfaces, stop and explain the missing adapter rather than guessing.
-
 Hard rules:
 1. First output a plan only: harness name and version, protocol (OpenAI Chat Completions / Anthropic Messages / MCP stdio / in-process Python / unsupported), exact files you would change, exact commands, rollback. Wait for approval. Do not edit yet.
 2. Use only documented surfaces from setup.md: `spec-agent wrap`, `spec-agent serve`, `spec-agent mcp-wrap`, or in-process `SpeculativeAgentEngine`. No other integration.
