@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from spec_agent.core.bayesian import BayesianOutcomeModel, GitWorkspaceFingerprint
 from spec_agent.core.budget import EpisodeBudgetController
 from spec_agent.core.calibration import CalibrationAuditor
+from spec_agent.core.controller import TurnSpeculationController
 from spec_agent.core.gate import AdaptiveSpeculationGate
 from spec_agent.core.prediction import OutcomePrediction
 from spec_agent.models.lifecycle import BackendLifecycleHook
@@ -116,6 +117,7 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
         calibration_auditor: CalibrationAuditor | None = None,
         episode_budget_controller: EpisodeBudgetController | None = None,
         backend_lifecycle_hook: BackendLifecycleHook | None = None,
+        turn_controller: TurnSpeculationController | None = None,
     ) -> None:
         if max_prefetch_branches is not None:
             if type(max_prefetch_branches) is not int or not 1 <= max_prefetch_branches <= 16:
@@ -265,6 +267,7 @@ request, preceding input prefix, ordered tool-call IDs, and every tool output ma
             enable_counterfactual_synthesis=enable_counterfactual_synthesis,
             counterfactual_transition_confidence=counterfactual_transition_confidence,
             enable_session_rewrites=enable_session_rewrites,
+            turn_controller=turn_controller,
         )
 
     @property

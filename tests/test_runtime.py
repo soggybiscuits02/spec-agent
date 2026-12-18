@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from spec_agent.core.controller import TurnSpeculationController
 from spec_agent.core.engine import SpeculativeAgentEngine, ToolCall
 from spec_agent.core.memory import SpeculativeMemory, TransactionState
 from spec_agent.core.verifier import VerificationGate
@@ -33,6 +34,36 @@ def model_for(output: str):
             return {"content": f"thought from {history[-1]['content']}"}
         return {"tool": "lookup", "args": {"key": "x"}}
     return model
+
+
+def test_engine_uses_injected_shared_turn_controller_verifier():
+    class RecordingVerifier(VerificationGate):
+        def __init__(self):
+            self.calls = 0
+
+        def verify(self, predicted, actual, mode="exact", **kwargs):
+            self.calls += 1
+            return VerificationGate.verify(predicted, actual, mode=mode, **kwargs)
+
+    async def run():
+        verifier = RecordingVerifier()
+        controller = TurnSpeculationController(verifier=verifier)
+
+        async def world(call, history):
+            return "value"
+
+        async def tool(call):
+            return "value"
+
+        engine = SpeculativeAgentEngine(
+            model_for(""), world, turn_controller=controller
+        )
+        _, _, verified = await engine.execute_step_speculative([], tool)
+        assert verified is True
+        assert engine.turn_controller is controller
+        assert verifier.calls >= 1
+
+    asyncio.run(run())
 
 
 def test_matching_prediction_commits_and_overlaps():

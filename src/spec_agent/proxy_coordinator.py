@@ -120,6 +120,7 @@ class TurnAheadProxyCoordinator:
         enable_counterfactual_synthesis: bool = False,
         counterfactual_transition_confidence: float | None = None,
         enable_session_rewrites: bool = True,
+        turn_controller: TurnSpeculationController | None = None,
     ) -> None:
         if type(max_speculative_branches) is not int or not 1 <= max_speculative_branches <= 16:
             raise ValueError("max_speculative_branches must be an integer between 1 and 16")
@@ -160,7 +161,9 @@ class TurnAheadProxyCoordinator:
         self._session_context = f"process:{uuid.uuid4().hex}"
         self.model = bayesian_model or proxy._make_bayesian_model()
         self.gate = adaptive_gate or AdaptiveSpeculationGate(known_fast_tools=frozenset())
-        self.turn_controller = TurnSpeculationController()
+        self.turn_controller = (
+            turn_controller if turn_controller is not None else TurnSpeculationController()
+        )
         self.auditor = calibration_auditor or CalibrationAuditor()
         self.budget = episode_budget_controller or EpisodeBudgetController(
             max_wasted_continuation_tokens=32_768,

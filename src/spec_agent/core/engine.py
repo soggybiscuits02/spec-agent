@@ -13,11 +13,11 @@ from typing import Any, Awaitable, Callable, Mapping, Sequence, TypeAlias
 
 from .budget import EpisodeBudgetController
 from .calibration import CalibrationAuditor
-from .controller import TurnSpeculationController
+from .controller import ObservationVerifier, TurnSpeculationController
 from .gate import AdaptiveSpeculationGate, GateDecision
 from .memory import HistoryTransaction, SpeculativeMemory
 from .prediction import OutcomePrediction
-from .verifier import AbstractStateExtractor, AbstractToolState, VerificationGate, VerificationMode
+from .verifier import AbstractStateExtractor, AbstractToolState, VerificationMode
 
 History: TypeAlias = list[dict[str, Any]]
 TargetModel: TypeAlias = Callable[[History], Awaitable[Mapping[str, Any]]]
@@ -77,7 +77,8 @@ class SpeculativeAgentEngine:
         speculative_world_model: WorldModel,
         verification_mode: str | VerificationMode = VerificationMode.EXACT,
         *,
-        verifier: VerificationGate | None = None,
+        verifier: ObservationVerifier | None = None,
+        turn_controller: TurnSpeculationController | None = None,
         semantic_verifier: Callable[[str, str], bool] | None = None,
         abstract_state_extractor: AbstractStateExtractor | None = None,
         memory: SpeculativeMemory | None = None,
@@ -137,8 +138,13 @@ class SpeculativeAgentEngine:
             from .synthesizer import CounterfactualStateSynthesizer
             self._counterfactual_synthesizer = CounterfactualStateSynthesizer()
         self.verification_mode = verification_mode
-        self.verifier = verifier or VerificationGate()
-        self.turn_controller = TurnSpeculationController()
+        if turn_controller is not None and verifier is not None and turn_controller.verifier is not verifier:
+            raise ValueError("pass either a shared turn_controller or its verifier, not conflicting values")
+        self.turn_controller = (
+            turn_controller if turn_controller is not None else TurnSpeculationController(verifier)
+        )
+        # Backward-compatible inspection point; the controller is authoritative.
+        self.verifier = self.turn_controller.verifier
         self.semantic_verifier = semantic_verifier
         self.abstract_state_extractor = abstract_state_extractor
         if VerificationMode(verification_mode) is VerificationMode.ABSTRACT and abstract_state_extractor is None:
@@ -804,12 +810,18 @@ class SpeculativeAgentEngine:
                     return (
                         candidate.abstract_state is not None
                         and actual_state is not None
-                        and candidate.abstract_state.equivalent_to(actual_state)
+                        and self.turn_controller.verify(
+                            candidate.abstract_state.to_observation(),
+                            actual_state.to_observation(),
+                        )
                     )
                 if self.clean_pass_summary:
-                    return candidate.normalized_observation == actual_observation
+                    return self.turn_controller.canonical_match(
+                        candidate.normalized_observation,
+                        actual_observation,
+                        lambda value: value,
+                    )
                 return self.turn_controller.verify(
-                    self.verifier,
                     candidate.raw_output,
                     real_output,
                     mode=self.verification_mode,

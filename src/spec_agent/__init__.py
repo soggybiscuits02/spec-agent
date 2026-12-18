@@ -3,6 +3,7 @@
 from .core.bayesian import BayesianOutcomeModel, GitWorkspaceFingerprint, WorkspaceFingerprint
 from .core.budget import EpisodeBudgetController, EpisodeBudgetState
 from .core.calibration import CalibrationAuditor
+from .core.controller import TurnSpeculationController
 from .core.engine import SpeculativeAgentEngine, ToolCall
 from .core.gate import AdaptiveSpeculationGate, GateDecision
 from .core.prediction import OutcomePrediction
@@ -20,6 +21,7 @@ __all__ = [
     "OutcomePrediction",
     "SpeculativeAgentEngine",
     "ToolCall",
+    "TurnSpeculationController",
     "VerificationGate",
     "WorkspaceFingerprint",
 ]

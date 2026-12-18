@@ -6,6 +6,8 @@ from collections import Counter
 
 import pytest
 
+from spec_agent.core.controller import TurnSpeculationController
+from spec_agent.core.verifier import VerificationGate
 from spec_agent.proxy import OpenAIChatCompletionsProxy
 from spec_agent.proxy_turn import ContextualToolCall
 from spec_agent.tools.canonicalize import canonicalize_pytest_output
@@ -136,11 +138,22 @@ async def test_cold_to_warm_learning_enables_verified_turn_ahead_hit():
             writer.close()
             await writer.wait_closed()
 
+    class RecordingVerifier(VerificationGate):
+        def __init__(self):
+            self.calls = 0
+
+        def verify(self, predicted, actual, mode="exact", **kwargs):
+            self.calls += 1
+            return VerificationGate.verify(predicted, actual, mode=mode, **kwargs)
+
+    verifier = RecordingVerifier()
+    controller = TurnSpeculationController(verifier=verifier)
     server = await asyncio.start_server(upstream, "127.0.0.1", 0)
     upstream_port = server.sockets[0].getsockname()[1]
     proxy = await OpenAIChatCompletionsProxy(
         f"http://127.0.0.1:{upstream_port}/v1", port=0,
         prefetch_ready_timeout_seconds=0.5,
+        turn_controller=controller,
     ).start()
     try:
         for _ in range(5):
@@ -155,6 +168,8 @@ async def test_cold_to_warm_learning_enables_verified_turn_ahead_hit():
         summary = proxy.coordinator.summary()
         assert summary["speculative_hits"] >= 1
         assert counts["continuation"] - summary["speculative_hits"] == 3
+        assert proxy.coordinator.turn_controller is controller
+        assert verifier.calls >= summary["speculative_hits"]
     finally:
         await proxy.close()
         server.close()

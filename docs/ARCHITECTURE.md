@@ -21,6 +21,7 @@
 ## Components
 
 - `core.engine`: asynchronous orchestration, sequential baseline, and adaptive routing entry point.
+- `core.controller`: injection point for one observation-verifier implementation shared by an in-process engine and HTTP proxy. Both invoke it for candidate-vs-observation matching when given the same controller. The adapters still own distinct protocols, canonicalization inputs, tool execution, and commit rules; the proxy retains independent request-envelope/prefix/call-ID guards and cannot relax them through a custom verifier.
 - `core.gate`: online per-tool expected-cost gate with sequential fast path and latency/hit-rate telemetry.
 - `core.verifier`: byte-exact, parsed-JSON, prefix, callback-semantic, and Abstract State Verification (ASV). ASV canonicalizes both branches' target observations; it does not validate abstraction sufficiency.
 - `core.memory`: isolated history snapshots with one-shot transaction state. Provider KV-cache state is not included.
