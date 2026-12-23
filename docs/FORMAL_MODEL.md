@@ -1,6 +1,6 @@
 # Formal Model and Correctness Conditions
 
-This note specifies the one-tool-step runtime, its cost-aware routing rule, and the assumptions behind accepted continuations. It is a conditional correctness argument—not a proof that a learned predictor is accurate or that any provider exposes transactional KV-cache semantics.
+This note specifies the one-tool-step runtime, its cost-aware routing rule, and the assumptions behind accepted continuations. It is a conditional correctness argument—not a proof that a learned predictor is accurate or that any provider exposes transactional KV-cache semantics. Distributional losslessness, JSON/prefix lossiness, the extra-tool vs extra-model dichotomy, and positioning versus SWAN/SPORK/Leviathan are in [THEORY.md](THEORY.md).
 
 ## 1. Definitions
 

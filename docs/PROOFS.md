@@ -85,6 +85,12 @@ Suppose the exact-mode verifier accepts, or ASV extracts equal states; the targe
 
 The bound is about target-adapter completion-token limits and requests launched by this runtime. It does **not** establish remote provider billing, prompt-token, tool-call-token, or post-cancellation GPU-work bounds. The miss wall-clock metric is an observed operational threshold (step elapsed time less measured real-tool latency, floored at zero); crossing it latches future adaptive routing to sequential mode but cannot cap an already-running step. The aborted-branch budget counts actual discarded candidates rather than successful hits; in-flight reservations prevent concurrent over-admission and are released when branches settle. It does not bound remote work after cancellation.
 
+## Lemma 11 — Non-exact hit paths may commit a different string than sequential
+
+**Claim.** In `json`, `prefix`, and `semantic` modes, a true verifier decision does not imply that the committed hit observation equals the sequential observation string. The engine appends `candidate.normalized_observation` on a hit.
+
+**Proof.** `VerificationGate.verify` in JSON mode compares parsed values; two strings can parse equal and differ as Python strings. Prefix mode compares `real.startswith(spec)` and is true for any nonempty prefix. Semantic mode is an arbitrary callback. The hit commit in `_continue_speculative` uses the candidate’s normalized prediction, not `real_output`. Therefore the sequential and hit transcripts can diverge on the tool string even though the verifier returned true. Exact mode is excluded by Lemma 5. Abstract mode is excluded when `to_observation()` is deterministic and states are equal (Lemma 7). See Theorem 2 in [THEORY.md](THEORY.md). ∎
+
 ## Non-claims
 
 - Prefix, JSON, and callback-based semantic verification do not establish byte-identical target contexts. ASV does so by canonicalization when extracted states compare equal, but does not establish that the abstraction is sufficient for task quality.
