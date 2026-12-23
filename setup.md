@@ -1,6 +1,6 @@
 # spec-agent setup — every integration scenario
 
-**Status:** experimental `v0.4.0`. This file is the canonical integration manual. The pasteable agent prompt is in [`SETUP_PROMPT.md`](SETUP_PROMPT.md).
+**Status:** experimental `v0.4.0`. This file is the canonical integration manual. Paste [`SETUP_PROMPT.md`](SETUP_PROMPT.md) into a coding agent. Documentation map: [`docs/README.md`](docs/README.md).
 
 spec-agent does **not** run your tools and does **not** replace your agent. It either (1) sits on the **model HTTP wire** and prefetches the *next* model continuation after a tool result it has seen before, or (2) you call `SpeculativeAgentEngine` inside a Python tool loop you already own.
 
